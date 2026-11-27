@@ -12,7 +12,7 @@ export async function packDependencies(source,target,lockHash){
    const path=relative?relative+'/'+name:name,info=await lstat(join(source,path))
    if(!safePath(path)||info.isSymbolicLink())throw new Error('Invalid dependency file: '+path)
    if(info.isDirectory())await walk(path)
-   else if(info.isFile())files.push({path,data:(await readFile(join(source,path))).toString('base64')})
+   else if(info.isFile()&&!/\.d\.(?:ts|mts|cts)$|\.map$/i.test(name))files.push({path,data:(await readFile(join(source,path))).toString('base64')})
   }
  }
  await walk()

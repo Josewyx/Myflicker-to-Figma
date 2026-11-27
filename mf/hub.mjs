@@ -7,15 +7,15 @@ import {variableModeLimitDiagnostic} from '../lib/native-diagnostics.mjs'
 import {designSync} from '../lib/design-sync.mjs'
 import {scanProject,matchProjectAssets,projectMappings} from '../lib/project-index.mjs'
 import {recipes} from '../lib/recipes.mjs'
-import {timingSafeEqual} from 'node:crypto'
 import {randomUUID} from 'node:crypto'
 import {realpath,stat} from 'node:fs/promises'
-import {LocalBridge} from '../lib/bridge.mjs'
+import {dirname,parse,sep} from 'node:path'
+import {LocalBridge,hello,readBody} from '../lib/bridge.mjs'
 import {LocalFigmaTasks,FIGMA_USE_CONTRACT} from '../lib/figma-use-contract.mjs'
 import {requiredQueryFeatureVersion} from '../lib/catalog.mjs'
 import {preflightScript,ScriptPreflightError} from '../lib/script-preflight.mjs'
 import {readAssets,saveAssets,localResult} from '../lib/assets.mjs'
-import {bridgeToken} from '../lib/storage.mjs'
+import {agentToken,bridgeToken,credentialsEqual} from '../lib/storage.mjs'
 import {configuration,PACKAGE,PROTOCOL} from './config.mjs'
 import {prepareMfCompanion} from './companion.mjs'
 import {validateCall,textResult,readGuide} from './tools.mjs'
@@ -24,12 +24,23 @@ import {versionHealth} from './connection-health.mjs'
 import {createSetupPage} from './setup-page.mjs'
 
 const json=(res,status,value)=>{if(!res.destroyed){res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(value))}}
-async function readBody(req){let size=0;const chunks=[];for await(const b of req){size+=b.length;if(size>24*1024*1024)throw new Error('Request exceeds 24 MiB');chunks.push(b)}return JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}')}
-const equal=(a,b)=>typeof a==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b))
+
+async function resolveWorkspace(input,configured){
+  if(typeof input!=='string'||!input.trim())throw Object.assign(Error('Workspace required'),{code:'WORKSPACE_REQUIRED'})
+  let workspace,info
+  try{workspace=await realpath(input);info=await stat(workspace)}
+  catch(error){if(['ENOENT','ENOTDIR','EACCES','EPERM','EINVAL','ERR_INVALID_ARG_VALUE'].includes(error.code))throw Object.assign(Error('Workspace must be an accessible directory'),{code:'INVALID_WORKSPACE'});throw error}
+  if(!info.isDirectory())throw Object.assign(Error('Workspace must be a directory'),{code:'INVALID_WORKSPACE'})
+  const volumeRoot=workspace===parse(workspace).root||dirname(workspace)===sep+'Volumes'||info.dev!==(await stat(dirname(workspace))).dev
+  if(volumeRoot&&(!configured||workspace!==await realpath(configured).catch(()=>null)))throw Object.assign(Error('Filesystem and volume roots require an explicit MF_FIGMA_WORKSPACE'),{code:'WORKSPACE_ROOT_REJECTED'})
+  return workspace
+}
 
 export class MfHub extends LocalBridge{
-  constructor(options){super(options);this.config=options;this.clients=new Map();this.tasks=new LocalFigmaTasks();this.idempotency=new IdempotencyStore(options.home);this.stepTasks=new StepTasks(options.home);this.lastUse=Date.now();this.setupPage=createSetupPage({hub:this,reveal:options.reveal})}
+  constructor(options){super({...options,version:PACKAGE.version,protocol:PROTOCOL});this.config=options;this.clients=new Map();this.tasks=new LocalFigmaTasks();this.idempotency=new IdempotencyStore(options.home);this.stepTasks=new StepTasks(options.home);this.lastUse=Date.now();this.setupPage=createSetupPage({hub:this,reveal:options.reveal})}
   async initialize(){
+    this.agentCredential=await agentToken(this.config.home)
+    if(credentialsEqual(this.token,this.agentCredential))throw Error('Figma agent and companion credentials must be distinct')
     await this.start()
     try{this.companion=await prepareMfCompanion({...this.config,port:this.port,token:this.token})}catch(e){await this.close();throw e}
     this.cleanup=setInterval(()=>{
@@ -42,12 +53,14 @@ export class MfHub extends LocalBridge{
   status(client,{compact=false}={}){
     const documents=this.list().map(d=>({...d,fileKey:d.fileKey??`local:${d.connectionId}`}))
     const previous=client?.binding
+    const anonymousWrites=this.unresolvedAnonymous()
     const value={product:'myflicker-to-figma',protocol:PROTOCOL,version:PACKAGE.version,ready:!!this.companion,backend:'local',officialMcpUsed:false,officialMcpQuotaUsed:false,accountPermissionsStillApply:true,bridgePort:this.port,companion:this.companion??null,setupUrl:`http://127.0.0.1:${this.port}/setup`,documents,figmaUseContract:FIGMA_USE_CONTRACT,
+      ...(anonymousWrites?{anonymousRecovery:{state:'unresolved',operations:anonymousWrites,nextAction:'Inspect the original anonymous file in Figma before repeating any previous write.'}}:{}),
       connectionHealth:versionHealth(PACKAGE.version,documents),
       documentBinding:{state:previous?(documents.some(d=>d.connectionId===previous.connectionId)?'connected':'disconnected'):'unbound',lastSelected:previous??null,requiresSelection:previous?!documents.some(d=>d.connectionId===previous.connectionId):documents.length>1},
       limits:'No metered local calls. Figma API/account permissions and technical limits apply. Native export_animation is separate from official cloud export_video.'}
     if(compact){
-      value.documents=documents.map(d=>({connectionId:d.connectionId,fileKey:d.fileKey,name:d.name,editorType:d.editorType,busy:d.busy,needsInspection:d.needsInspection,featureVersion:d.featureVersion,companionVersion:d.companionVersion,capabilities:{features:Object.fromEntries(Object.entries(d.capabilities.features).map(([k,v])=>[k,{state:v.state}]))}}))
+      value.documents=documents.map(d=>({connectionId:d.connectionId,fileKey:d.fileKey,name:d.name,editorType:d.editorType,busy:d.busy,quarantined:d.quarantined,needsInspection:d.needsInspection,featureVersion:d.featureVersion,companionVersion:d.companionVersion,capabilities:{features:Object.fromEntries(Object.entries(d.capabilities.features).map(([k,v])=>[k,{state:v.state}]))}}))
       value.figmaUseContract={baseline:FIGMA_USE_CONTRACT.baseline,featureVersion:FIGMA_USE_CONTRACT.featureVersion}
     }
     return value
@@ -59,10 +72,13 @@ export class MfHub extends LocalBridge{
     return doc
   }
   async execute(client,name,args,signal,internal={}){
-    let dispatched=false,lease
+    let dispatched=false,nativeCompleted=false,isCanvasMutation=false,lease,operationId,selectedDoc
+    const owner=client.owner??client.id
+    const settle=async output=>{const pending=lease;lease=undefined;await this.idempotency.finish(pending,output)}
     const timing={}
     try{
       const tool=validateCall(name,args)
+      isCanvasMutation=Boolean(tool.mutation&&!(name==='use_figma'&&args.readOnly))
       if(name==='figma_status')return textResult(this.status(client,args))
       if(name==='figma_setup')return textResult({...this.companion,setupUrl:this.status().setupUrl,instructions:'打开连接向导，在 Figma 文件选择窗口左侧点“下载”，选择 Myflicker-to-Figma（本机专用）中的 manifest.json。首次导入后，在目标文件运行 Myflicker-to-Figma，保持窗口打开或收起。无需用户配置端口、复制密钥或操控电脑。'})
       if(name==='figma_connect'){
@@ -79,32 +95,42 @@ export class MfHub extends LocalBridge{
         client.binding=doc;return textResult({selected:doc})
       }
       if(tool.hostOnly){
-        if(name==='project_index')return textResult(await scanProject(client.workspace,args))
-        if(name==='project_match')return textResult(matchProjectAssets(await scanProject(client.workspace,{}),{...args,mappings:(await projectMappings(client.workspace)).mappings}))
-        if(name==='project_mappings')return textResult(await projectMappings(client.workspace,args))
-        if(name==='local_recipes'){if(args.action==='save')preflightScript(args.code);return textResult(await recipes(client.workspace,args))}
+        client.pending++
+        try{
+          if(name==='project_index')return textResult(await scanProject(client.workspace,{...args,signal}))
+          if(name==='project_match')return textResult(matchProjectAssets(await scanProject(client.workspace,{signal}),{...args,mappings:(await projectMappings(client.workspace,{signal})).mappings}))
+          if(name==='project_mappings')return textResult(await projectMappings(client.workspace,{...args,signal}))
+          if(name==='local_recipes'){if(args.action==='save')preflightScript(args.code);return textResult(await recipes(client.workspace,args))}
+        }finally{client.pending--}
       }
-      const doc=this.document(client)
+      const doc=selectedDoc=this.document(client)
       let wireName=name==='export_animation'?'use_figma':name
       if(doc.featureVersion<requiredQueryFeatureVersion(wireName,args))throw Object.assign(new Error('Figma 配套插件较旧，当前工具不可用。请打开连接向导，先关闭并重新运行 Figma 插件；仍不可用时点击“重新准备导入文件”，重新导入后确认目标文件再继续。'),{code:'COMPANION_UPDATE_REQUIRED'})
       const context=this.tasks.context(client.id,client.workspace,doc,args,name!=='create_session')
+      const scope=[client.workspace,context.fileKey]
       if(name==='create_session')return textResult({...this.tasks.create(client.id,client.workspace,doc,args),scope:'local MF task, scoped to this MCP connection and workspace'})
       if(name==='run_steps'){
-        if(args.action==='resolve'&&(doc.busy||doc.needsInspection))throw Object.assign(Error('Inspect affected resources and wait for the active write before resolving this step'),{recovery:{needsInspection:true}})
-        return textResult(await this.stepTasks.run([client.id,client.workspace,context.fileKey],args,(method,payload)=>{const {taskPageId,...validated}=payload;return this.execute(client,method,{...validated,...(method==='use_figma'?{fileKey:validated.fileKey??context.fileKey,description:validated.description??'Explicit checkpointed step'}:{})},signal,{taskPageId})}))
+        if(args.action==='resolve'&&(doc.busy||doc.quarantined||doc.needsInspection))throw Object.assign(Error('Inspect affected resources and wait for the active write before resolving this step'),{recovery:{needsInspection:true}})
+        client.pending++
+        try{
+          const result=await this.stepTasks.run(scope,args,(method,payload,checkpoint={})=>{
+            const {taskPageId,...validated}=payload
+            return this.execute(client,method,{...validated,...(method==='use_figma'?{fileKey:validated.fileKey??context.fileKey,description:validated.description??'Explicit checkpointed step'}:{})},signal,{taskPageId,...checkpoint})
+          },{knownTasks:client.stepTaskIds??=new Set()})
+          return result.isError?result:textResult(result)
+        }finally{client.pending--}
       }
-      if(tool.mutation&&args.idempotencyKey!==undefined){lease=await this.idempotency.begin([client.id,client.workspace,context.fileKey],args.idempotencyKey,name,args);if(lease.output!==undefined)return lease.output}
-      if(name==='operation_status')return textResult(this.operation(doc.connectionId,args.operationId,client.id,args.includeResult))
+      if(name==='operation_status')return textResult(this.operation(doc.connectionId,args.operationId,owner,args.includeResult))
       if(name==='get_metadata'&&args.responseMode==='recovery'&&(!args.nodeId||args.profile==='summary'||args.offset!==undefined||args.limit!==undefined))throw Error('Recovery response requires affected nodeId, full/default profile and no offset/limit')
       const preparedCode=name==='use_figma'?preflightScript(args.code,{codeLayerCreation:doc.capabilities?.features?.codeLayerCreation?.state}):undefined
       if(name==='use_figma'&&args.verify&&(Boolean(args.verify.nodeId)===Boolean(args.verify.resultPath)||args.verify.resultPath&&!/^(?:\$|[A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(args.verify.resultPath)))throw Error('verify requires exactly one nodeId or resultPath')
       const readProgram=name==='use_figma'&&args.readOnly?readOnlyProgram(preparedCode):undefined
       if(args.readOnly&&args.trackCreated)throw Error('readOnly and trackCreated cannot be combined')
-      if(name==='rollback'){const original=this.operation(doc.connectionId,args.operationId,client.id,false);if(original.method!=='use_figma'||original.state!=='failed')throw Error('Rollback requires a failed use_figma operation owned by this MCP connection/file')}
+      if(name==='rollback'){const original=this.operation(doc.connectionId,args.operationId,owner,false);if(original.method!=='use_figma'||original.state!=='failed')throw Error('Rollback requires a failed use_figma operation owned by this MCP connection/file')}
 
       client.pending++
       try{
-        let payload={...args,...(preparedCode!==undefined?{code:preparedCode}:{}),...(readProgram?{readOnlyProgram:readProgram}:{}),...internal}
+        let payload={...args,...(preparedCode!==undefined?{code:preparedCode}:{}),...(readProgram?{readOnlyProgram:readProgram}:{}),...(internal.taskPageId?{taskPageId:internal.taskPageId}:{})}
         if(['get_design_context','get_figjam','get_component_context'].includes(name)&&payload.includeScreenshot===undefined)payload.includeScreenshot=false
         if(name==='design_diff'){wireName='get_design_context';payload={nodeId:args.nodeId,semantic:true,includeScreenshot:false,dedupeStyles:false,dedupeComponents:false,maxNodes:args.maxNodes??1500,maxBytes:args.maxBytes??2097152,depth:30}}
 
@@ -114,9 +140,15 @@ export class MfHub extends LocalBridge{
           preflightScript(payload.code)
         }
         signal?.throwIfAborted()
-        const operationId=randomUUID()
+        operationId=internal.operationId??randomUUID()
+        if(isCanvasMutation&&args.idempotencyKey!==undefined){
+          lease=await this.idempotency.begin(scope,args.idempotencyKey,name,args,operationId)
+          if(lease.output!==undefined)return lease.output
+          signal?.throwIfAborted()
+        }
         dispatched=true
-        const response=await this.call(doc.connectionId,wireName,payload,{signal,mutation:tool.mutation&&!(name==='use_figma'&&args.readOnly),owner:client.id,operationId,...(name==='rollback'?{recoveryOf:args.operationId}:{}),inspect:tool.inspect&&args.profile!=='summary'&&args.offset===undefined&&args.limit===undefined,onMetric:metric=>{for(const key of ['queueMs','bridgeMs'])if(Number.isFinite(metric[key]))timing[key]=Math.round(metric[key]*100)/100}})
+        const response=await this.call(doc.connectionId,wireName,payload,{signal,mutation:isCanvasMutation,owner,operationId,...(name==='rollback'?{recoveryOf:args.operationId}:{}),inspect:tool.inspect&&args.profile!=='summary'&&args.offset===undefined&&args.limit===undefined,onMetric:metric=>{for(const key of ['queueMs','bridgeMs'])if(Number.isFinite(metric[key]))timing[key]=Math.round(metric[key]*100)/100}})
+        nativeCompleted=true
         if(name==='design_diff')response.value=await designSync({workspace:client.workspace,fileKey:context.fileKey,nodeId:args.nodeId,snapshot:response.value,captureOptions:payload,action:args.action??'compare',expectedRevision:args.expectedRevision})
         if(name==='get_metadata'&&args.responseMode==='recovery')response.value=recoveryResponse(response.value,response.recovery)
         if(name==='export_animation'){
@@ -141,19 +173,28 @@ export class MfHub extends LocalBridge{
         }
         if(files.length){out.structuredContent.files=files;out.content.push({type:'text',text:JSON.stringify({files})})}
         if(context.task){context.task.calls++;context.task.files.add(context.fileKey)}
-        this.completeOutput(doc.connectionId,operationId,client.id,out.structuredContent)
-        if(lease)await this.idempotency.finish(lease,out)
+        this.completeOutput(doc.connectionId,operationId,owner,out.structuredContent)
+        if(lease)await settle(out)
         return out
       }finally{client.pending--}
     }catch(error){
-      const value={error:String(error.message??error),safeToRetryWithoutCanvasRead:error.executionState==='unknown'?false:!dispatched||error.safeToRetryWithoutCanvasRead===true,...(error.operationId?{operationId:error.operationId}:{})}
+      const id=error.operationId??(dispatched||lease?.id?operationId:undefined)
+      if(nativeCompleted){
+        Object.assign(error,{executionState:isCanvasMutation?'completed':'read-only',failureClass:'host-error',hostState:'failed',canvasState:isCanvasMutation?'completed':'read-only'})
+        if(isCanvasMutation)Object.assign(error,{operationId,suggestedAction:'query-operation-status',reconcile:{tool:'operation_status',args:{operationId,includeResult:true}}})
+        this.failOutput(selectedDoc.connectionId,operationId,owner,error)
+      }
+      const safe=error.executionState==='unknown'?!isCanvasMutation:!dispatched||!isCanvasMutation||error.safeToRetryWithoutCanvasRead===true
+      const value={error:String(error.message??error),safeToRetryWithoutCanvasRead:safe,...(id?{operationId:id}:{})}
       if(Object.keys(timing).length)value.performance={...timing}
       if(error.code){value.code=error.code;value.setupUrl=this.status().setupUrl}
       if(error instanceof ScriptPreflightError)value.diagnostic={stage:'preflight',...error.diagnostic}
       const nativeDiagnostic=variableModeLimitDiagnostic(error);if(nativeDiagnostic)value.diagnostic=nativeDiagnostic
       Object.assign(value,errorDetails(error,{safe:value.safeToRetryWithoutCanvasRead,diagnostic:value.diagnostic,args}))
       for(const key of ['recovery','cleanup','batchResult','createdNodeIds'])if(error[key])value[key]=error[key]
-      const out={...textResult(value),isError:true};if(lease?.id)await this.idempotency.finish(lease,out);return out
+      const out={...textResult(value),isError:true}
+      if(lease?.id)try{await settle(out)}catch{return {...textResult({...value,checkpointState:'unconfirmed'}),isError:true}}
+      return out
     }
   }
   async route(req,res){
@@ -161,7 +202,8 @@ export class MfHub extends LocalBridge{
     if(!req.url?.startsWith('/mf/'))return super.route(req,res)
     if(this.stopped)return json(res,503,{error:'Bridge stopped'})
     if(![`127.0.0.1:${this.port}`,`localhost:${this.port}`].includes(req.headers.host)||req.headers.origin)return json(res,403,{error:'Local agent requests only'})
-    if(!equal(req.headers.authorization,`Bearer ${this.token}`))return json(res,401,{error:'Pairing token required'})
+    if(req.url==='/mf/hello'&&req.method==='POST')return hello(req,res,this.agentCredential,{version:PACKAGE.version,protocol:PROTOCOL,ready:!!this.companion})
+    if(!credentialsEqual(req.headers.authorization,`Bearer ${this.agentCredential}`))return json(res,401,{error:'Agent token required'})
     if(req.method!=='POST')return json(res,405,{error:'POST required'})
     this.lastUse=Date.now()
     const data=await readBody(req)
@@ -173,10 +215,9 @@ export class MfHub extends LocalBridge{
     if(req.url==='/mf/open'){
       if(!this.companion)return json(res,503,{error:'Preparing companion'})
       if(this.clients.size>=1000)return json(res,429,{error:'Too many concurrent MCP connections'})
-      if(typeof data.workspace!=='string')return json(res,400,{error:'Workspace required'})
-      const workspace=await realpath(data.workspace),id=randomUUID()
-      if(!(await stat(workspace)).isDirectory())return json(res,400,{error:'Workspace must be a directory'})
-      this.clients.set(id,{id,workspace,binding:null,pending:0,lastUse:Date.now()})
+      const workspace=await resolveWorkspace(data.workspace,this.config.workspace??process.env.MF_FIGMA_WORKSPACE),id=randomUUID()
+      if(data.owner!==undefined&&(typeof data.owner!=='string'||!/^[a-f0-9]{64}$/.test(data.owner)))return json(res,400,{error:'Invalid client ownership capability'})
+      this.clients.set(id,{id,owner:data.owner??id,workspace,binding:null,pending:0,lastUse:Date.now()})
       return json(res,200,{clientId:id})
     }
     const client=this.clients.get(data.clientId)

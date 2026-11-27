@@ -7,6 +7,7 @@ export async function packageFiles(root){
   async function walk(path){
     const parts=path.split(/[\\/]/)
     if(isAbsolute(path)||parts.some(p=>['..','.git','.figma'].includes(p))||(parts.includes('node_modules')&&parts[0]!=='vendor'))throw new Error('Invalid distributable path: '+path)
+    if(parts.join('/')==='lib/dom-capture.mjs')return
     const info=await lstat(join(root,path))
     if(info.isSymbolicLink())throw new Error('Distributable cannot contain symlinks: '+path)
     if(info.isDirectory())for(const name of await readdir(join(root,path)))await walk(join(path,name))

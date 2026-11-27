@@ -12,5 +12,6 @@ export function configuration(env=process.env){
   const port=Number(env.MF_FIGMA_PORT??savedPort??3057)
   if(!Number.isInteger(port)||port<1024||port>65535)throw new Error('MF_FIGMA_PORT must be 1024–65535')
   const importParent=env.MF_FIGMA_IMPORT_PARENT!==undefined?(env.MF_FIGMA_IMPORT_PARENT?resolve(env.MF_FIGMA_IMPORT_PARENT):null):env.MF_FIGMA_HOME?null:join(homedir(),'Downloads')
-  return {home,port,importParent,timeoutMs:120000,portExplicit:env.MF_FIGMA_PORT!==undefined}
+  const workspace=env.MF_FIGMA_WORKSPACE?resolve(env.MF_FIGMA_WORKSPACE):undefined
+  return {home,port,importParent,workspace,timeoutMs:120000,portExplicit:env.MF_FIGMA_PORT!==undefined}
 }

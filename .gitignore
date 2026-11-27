@@ -12,6 +12,8 @@ releases/
 coverage/
 *.tgz
 bridge-token
+agent-token
+plugin-id
 runtime.json
 oauth.json
 .installation.json

@@ -22,11 +22,11 @@ export function runInstaller(onProgress){
   child.once('exit',code=>code===0&&result?resolve(result):reject(new Error(error.trim()||'安装未完成。请重新打开 MyFlicker 后重试。')))
  })
 }
-export async function startInstallWizard({install=runInstaller,openApp=openLocal,port=0}={}){
+export async function startInstallWizard({install=runInstaller,openApp=openLocal,port=0,idleTimeoutMs=30*60*1000}={}){
  const nonce=randomBytes(24).toString('hex')
  const state={version,phase:'ready',progress:'等待开始安装',error:'',setupUrl:null}
  const apps={myflicker:await findDesktopApp('MyFlicker'),figma:await findDesktopApp('Figma')}
- let running=false
+ let running=false,idle
  const send=(res,status,value,isHtml=false)=>{
   res.writeHead(status,{'content-type':isHtml?'text/html; charset=utf-8':'application/json','cache-control':'no-store','x-content-type-options':'nosniff','x-frame-options':'DENY',...(isHtml?{'content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"}:{})})
   res.end(isHtml?value:JSON.stringify(value))
@@ -35,8 +35,8 @@ export async function startInstallWizard({install=runInstaller,openApp=openLocal
   try{
    const hosts=[`127.0.0.1:${server.address().port}`,`localhost:${server.address().port}`]
    if(!hosts.includes(req.headers.host)||req.headers.origin&&!hosts.map(h=>'http://'+h).includes(req.headers.origin))return send(res,403,{error:'Local installer only'})
-   if(req.method==='GET'&&req.url==='/')return send(res,200,html,true)
-   if(req.method==='GET'&&req.url==='/status')return send(res,200,{...state,nonce,apps:{myflicker:!!apps.myflicker,figma:!!apps.figma}})
+   if(req.method==='GET'&&req.url==='/')return send(res,200,html.replace('__MF_NONCE__',nonce),true)
+   if(req.method==='GET'&&req.url==='/status')return send(res,200,{...state,apps:{myflicker:!!apps.myflicker,figma:!!apps.figma}})
    if(req.method!=='POST'||!['/install','/open-myflicker','/open-figma'].includes(req.url))return send(res,404,{error:'Not found'})
    if(!String(req.headers['content-type']??'').startsWith('application/json'))return send(res,415,{error:'JSON required'})
    let text='';for await(const b of req){text+=b;if(text.length>2048)return send(res,413,{error:'Request too large'})}
@@ -58,13 +58,18 @@ export async function startInstallWizard({install=runInstaller,openApp=openLocal
      if(target.protocol!=='http:'||target.hostname!=='127.0.0.1'||target.pathname!=='/setup'||!target.port)throw new Error('连接向导地址无效，请重新运行安装器。')
      Object.assign(state,{phase:'done',progress:'MyFlicker 插件已安装',setupUrl:target.href})
     }catch(e){Object.assign(state,{phase:'failed',error:String(e.message).replaceAll(homedir(),'~').replace(/[a-f0-9]{64}/g,'[已隐藏]').slice(-1000),progress:'安装尚未完成'})}
-    finally{running=false}
+    finally{running=false;armIdle()}
    })()
   }catch{if(!res.headersSent)send(res,500,{error:'无法完成操作，请刷新页面后重试。'})}
  })
  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve)})
  // A forgotten setup tab must not leave an installer listening indefinitely.
- const idle=setTimeout(()=>{if(!running)server.close()},30*60*1000);idle.unref()
+ const armIdle=()=>{
+  clearTimeout(idle)
+  idle=setTimeout(()=>{if(running)armIdle();else server.close()},idleTimeoutMs)
+  idle.unref()
+ }
+ armIdle()
  server.on('close',()=>clearTimeout(idle))
  return {server,url:`http://127.0.0.1:${server.address().port}/`,state}
 }

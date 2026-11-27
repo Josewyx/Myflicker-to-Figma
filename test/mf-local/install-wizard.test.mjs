@@ -1,15 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFile} from 'node:fs/promises'
+import {once} from 'node:events'
 import vm from 'node:vm'
 import {startInstallWizard} from '../../mf/install-wizard.mjs'
 
-async function fixture(t,install){
- const wizard=await startInstallWizard({install,openApp:()=>{}})
+async function fixture(t,install,options={}){
+ const wizard=await startInstallWizard({install,openApp:()=>{},...options})
  t.after(()=>new Promise(r=>wizard.server.close(r)))
+ const page=await fetch(wizard.url),html=await page.text()
+ const nonce=html.match(/<meta name="mf-nonce" content="([a-f0-9]{48})">/)?.[1]
+ assert.ok(nonce);assert.ok(!html.includes('__MF_NONCE__'))
  const state=await (await fetch(wizard.url+'status')).json()
- const post=(path,input={nonce:state.nonce},headers={})=>fetch(wizard.url+path,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(input)})
- return {...wizard,post}
+ assert.equal(Object.hasOwn(state,'nonce'),false)
+ const post=(path,input={nonce},headers={})=>fetch(wizard.url+path,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(input)})
+ return {...wizard,page,html,nonce,post}
 }
 async function settled(wizard){
  for(let i=0;i<50;i++){
@@ -23,8 +28,11 @@ async function settled(wizard){
 test('installer page does not install on load; requires local origin and nonce, serializes work, and reports progress',async t=>{
  let calls=0,finish
  const wizard=await fixture(t,onProgress=>{calls++;onProgress('正在接入 MyFlicker');return new Promise(r=>{finish=r})})
- const page=await fetch(wizard.url)
+ const {page,html,nonce}=wizard
  assert.equal(page.status,200);assert.match(page.headers.get('content-security-policy'),/frame-ancestors 'none'/)
+ const secondTab=await (await fetch(wizard.url)).text()
+ assert.equal(secondTab.match(/<meta name="mf-nonce" content="([a-f0-9]{48})">/)?.[1],nonce)
+ assert.ok(html.includes('<meta name="mf-nonce"'))
  assert.equal(calls,0)
  assert.equal((await wizard.post('install',{nonce:'wrong'})).status,403)
  assert.equal((await wizard.post('install',undefined,{origin:'https://evil.example'})).status,403)
@@ -32,10 +40,24 @@ test('installer page does not install on load; requires local origin and nonce, 
  assert.equal((await wizard.post('install')).status,202)
  assert.equal(calls,1)
  assert.equal((await (await fetch(wizard.url+'status')).json()).progress,'正在接入 MyFlicker')
- assert.equal((await wizard.post('install')).status,409)
+ assert.equal((await wizard.post('install',{nonce:secondTab.match(/<meta name="mf-nonce" content="([a-f0-9]{48})">/)?.[1]})).status,409)
  finish({setupUrl:'http://127.0.0.1:3057/setup'})
  const state=await settled(wizard);assert.equal(state.phase,'done');assert.equal(state.setupUrl,'http://127.0.0.1:3057/setup')
  assert.equal((await wizard.post('install')).status,200);assert.equal(calls,1)
+})
+
+test('running installation rearms idle shutdown and completion rearms it again',async t=>{
+ let finish
+ const wizard=await fixture(t,()=>new Promise(r=>{finish=r}),{idleTimeoutMs:40})
+ await wizard.post('install')
+ await new Promise(r=>setTimeout(r,100))
+ assert.equal(wizard.server.listening,true)
+ assert.equal((await (await fetch(wizard.url+'status')).json()).phase,'installing')
+ const closed=once(wizard.server,'close')
+ finish({setupUrl:'http://127.0.0.1:3057/setup'})
+ assert.equal((await settled(wizard)).phase,'done')
+ await Promise.race([closed,new Promise((_,reject)=>setTimeout(()=>reject(new Error('Installer did not close after completion')),1000))])
+ assert.equal(wizard.server.listening,false)
 })
 
 test('installer displays failures, redacts credentials and allows a safe retry; nonlocal redirects are rejected',async t=>{
@@ -56,8 +78,8 @@ test('connection wizard guides import, switches to runtime and confirms actual c
  const elements=new Map(),clipboard=[]
  const $=id=>{if(!elements.has(id))elements.set(id,{hidden:false,disabled:false,textContent:'',dataset:{}});return elements.get(id)}
  let connected=false,reachable=true,compatible=true
- const document={body:{dataset:{}},getElementById:$}
- const state=()=>({version:'test',platform:'darwin',arch:'arm64',health:{state:compatible?'ready':'limited',compatible,filesReady:true,missingFiles:[],companions:connected?[{version:'test',featureVersion:8}]:[],message:'health'},manifest:'/private/manifest.json',actionNonce:'nonce',connected,documentCount:connected?1:0,documentNames:connected?['PRIVATE-FILE']:[]})
+ const document={body:{dataset:{}},getElementById:$,querySelector:selector=>selector==='meta[name="mf-nonce"]'?{content:'nonce'}:null}
+ const state=()=>({version:'test',platform:'darwin',arch:'arm64',health:{state:compatible?'ready':'limited',compatible,filesReady:true,missingFiles:[],companions:connected?[{version:'test',featureVersion:8}]:[],message:'health'},manifest:'/private/manifest.json',connected,documentCount:connected?1:0,documentNames:connected?['PRIVATE-FILE']:[]})
  const ctx=vm.createContext({document,navigator:{clipboard:{writeText:async text=>clipboard.push(text)}},fetch:async()=>({ok:reachable,json:async()=>state()}),setTimeout:()=>1,clearTimeout(){}})
  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],ctx)
  for(let i=0;i<4;i++)await new Promise(r=>setImmediate(r))

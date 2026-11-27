@@ -6,6 +6,12 @@ import {join} from 'node:path'
 import {createHash} from 'node:crypto'
 import {scanProject,matchProjectAssets,projectMappings} from '../lib/project-index.mjs'
 async function workspace(t){const root=await mkdtemp(join(tmpdir(),'dsh-index-'));t.after(()=>rm(root,{recursive:true,force:true}));return root}
+function abortAfter(checks){
+ const controller=new AbortController(),signal=controller.signal,throwIfAborted=signal.throwIfAborted.bind(signal)
+ let remaining=checks
+ signal.throwIfAborted=()=>{if(remaining--===0)controller.abort();throwIfAborted()}
+ return signal
+}
 test('bounded project index exposes evidence without source or secrets',async t=>{
  const w=await workspace(t);await mkdir(join(w,'src'));await mkdir(join(w,'node_modules'))
  await writeFile(join(w,'src','Button.tsx'),'export function Button(){return <button/>} const apiKey="do-not-return";')
@@ -119,4 +125,23 @@ test('single and bulk mapping writes honor the same workspace lock',async t=>{
  const busy=await projectMappings(w,{action:'set_many',mappings:[{kind:'component',figmaKey:'other',sourcePath:'Button.ts'}]})
  assert.equal(busy.ok,false);assert.deepEqual(busy.applied,[]);assert.equal(busy.failed.writeOutcome,'not-started')
  assert.equal(await readFile(lock,'utf8'),'another operation');assert.equal((await projectMappings(w)).mappings.length,1)
+})
+
+test('project scans and mapping inventories reject pre-aborted signals before starting',async t=>{
+ const w=await workspace(t),controller=new AbortController();controller.abort()
+ await assert.rejects(scanProject(w,{signal:controller.signal}),{name:'AbortError'})
+ await assert.rejects(projectMappings(w,{signal:controller.signal}),{name:'AbortError'})
+})
+test('project scan aborts during traversal without returning a partial index',async t=>{
+ const w=await workspace(t);await writeFile(join(w,'Button.ts'),'export function Button(){}')
+ const signal=abortAfter(8)
+ await assert.rejects(scanProject(w,{signal}),{name:'AbortError'})
+ assert.equal(signal.aborted,true)
+})
+test('mapping inventory aborts during traversal without returning partial mappings',async t=>{
+ const w=await workspace(t);await writeFile(join(w,'Button.ts'),'export function Button(){}')
+ for(const figmaKey of ['first','second'])await projectMappings(w,{action:'set',kind:'component',figmaKey,sourcePath:'Button.ts'})
+ const signal=abortAfter(7)
+ await assert.rejects(projectMappings(w,{signal}),{name:'AbortError'})
+ assert.equal(signal.aborted,true)
 })

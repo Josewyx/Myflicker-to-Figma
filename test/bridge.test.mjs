@@ -95,3 +95,36 @@ test('bridge reports queue/execution durations once without altering results or 
   const robust=b.call(id,'get_metadata',{}, {onMetric:()=>{throw Error('diagnostics failed')}})
   await runJob(b,id,runtime);await robust
 })
+
+test('unrelated metadata cannot clear targeted write barriers, durable fileKey barriers survive disconnect, and hung active quarantines safely',async t=>{
+  const b=await rig(t,40),id=(await (await request(b,'/connect',{name:'File',editorType:'figma',fileKey:'DurableKey1',fileKeyVerified:true})).json()).connectionId
+  const f=await fixtureRuntime(),other=f.figma.createFrame();other.name='Other';f.page.appendChild(other)
+  const failing=b.call(id,'batch_edit',{ops:[{type:'set_properties',nodeId:'1:99',properties:{opacity:0.5}}]},{mutation:true,owner:'w1',operationId:'op-target'})
+  const rej=assert.rejects(failing,/inspect/)
+  const poll1=await (await request(b,'/poll',{connectionId:id})).json()
+  await request(b,'/result',{connectionId:id,id:poll1.id,ok:false,error:'Target error'})
+  await rej
+  assert.equal(b.list()[0].needsInspection,true)
+  const unrelated=b.call(id,'get_metadata',{nodeId:other.id},{inspect:true})
+  await runJob(b,id,f.runtime);await unrelated
+  assert.equal(b.list()[0].needsInspection,true)
+  await request(b,'/disconnect',{connectionId:id})
+  const id2=(await (await request(b,'/connect',{name:'File',editorType:'figma',fileKey:'DurableKey1',fileKeyVerified:true})).json()).connectionId
+  assert.equal(b.list().find(d=>d.connectionId===id2).needsInspection,true)
+  assert.equal(b.operation(id2,'op-target','w1').requiresCanvasInspection,true)
+  const clear=b.call(id2,'get_metadata',{nodeId:'1:99'},{inspect:true})
+  const poll2=await (await request(b,'/poll',{connectionId:id2})).json()
+  await request(b,'/result',{connectionId:id2,id:poll2.id,ok:true,result:{value:{id:'1:99',type:'FRAME',childCount:0,children:[]},images:[]}})
+  await clear
+  assert.equal(b.list().find(d=>d.connectionId===id2).needsInspection,false)
+
+  const b2=await new LocalBridge({token:'a'.repeat(64),port:0,timeoutMs:25,quarantineGraceMs:25}).start();t.after(()=>b2.close())
+  const qid=await connect(b2,'Hang')
+  const hung=b2.call(qid,'use_figma',{code:'return 1'},{mutation:true,owner:'w2'})
+  const hungRej=assert.rejects(hung,/unknown/)
+  await request(b2,'/poll',{connectionId:qid});await hungRej
+  await new Promise(r=>setTimeout(r,50))
+  const entry=b2.list()[0]
+  assert.equal(entry.quarantined,true);assert.equal(entry.busy,false)
+  assert.equal((await request(b2,'/poll',{connectionId:qid})).status,409)
+})

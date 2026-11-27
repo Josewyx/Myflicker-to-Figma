@@ -26,10 +26,49 @@ test('script helper membership matches helper availability without exposing them
   const {value}=await f.runtime.run('use_figma',{code:`
     const frame=await figma.getNodeByIdAsync(${JSON.stringify(frame.id)}),limited=await figma.getNodeByIdAsync(${JSON.stringify(limited.id)});
     function check(target,key){return {present:key in target,callable:typeof target[key]==='function'}}
-    return {set:check(frame,'set'),query:check(frame,'query'),screenshot:check(frame,'screenshot'),createAutoLayout:check(figma,'createAutoLayout'),frameLayout:check(frame,'createAutoLayout'),limitedQuery:check(limited,'query'),limitedScreenshot:check(limited,'screenshot')};
+    return {set:check(frame,'set'),query:check(frame,'query'),screenshot:check(frame,'screenshot'),createAutoLayout:check(figma,'createAutoLayout'),icon:check(figma,'icon'),frameIcon:check(frame,'icon'),frameLayout:check(frame,'createAutoLayout'),limitedQuery:check(limited,'query'),limitedScreenshot:check(limited,'screenshot')};
   `})
-  for(const name of ['set','query','screenshot','createAutoLayout'])assert.deepEqual(plain(value[name]),{present:true,callable:true})
-  for(const name of ['frameLayout','limitedQuery','limitedScreenshot'])assert.deepEqual(plain(value[name]),{present:false,callable:false})
+  for(const name of ['set','query','screenshot','createAutoLayout','icon'])assert.deepEqual(plain(value[name]),{present:true,callable:true})
+  for(const name of ['frameLayout','frameIcon','limitedQuery','limitedScreenshot'])assert.deepEqual(plain(value[name]),{present:false,callable:false})
+})
+test('opt-in journal records convenience helper writes and cloned nodes',async()=>{
+  const f=await fixtureRuntime(),source=f.figma.createFrame()
+  source.clone=()=>f.figma.createFrame()
+  const code=`
+    const layout=figma.createAutoLayout().set({layoutMode:'VERTICAL', width:200, height:300})
+    const icon=figma.icon('search')
+    const clone=(await figma.getNodeByIdAsync('${source.id}')).clone()
+    return {layout:layout.id,icon:icon.id,clone:clone.id}
+  `
+  const {value,journal}=await f.runtime.run('use_figma',{code,journal:true})
+  assert.deepEqual(plain(journal.entries),[
+    {created:[value.layout],api:'createAutoLayout'},
+    {updated:{nodeId:value.layout,prop:'layoutMode'}},
+    {updated:{nodeId:value.layout,api:'resize'}},
+    {created:[value.icon],api:'icon'},
+    {created:[value.clone],api:'clone'}
+  ])
+  assert.equal(f.nodes.get(value.layout).height,300)
+  assert.equal((await f.runtime.run('use_figma',{code})).journal,undefined)
+})
+test('scene, asset, and component-link failures become unsafe to retry at the first canvas write',async()=>{
+  const f=await fixtureRuntime(),target=f.figma.createFrame()
+  const safe=error=>error.safeToRetryWithoutCanvasRead===true
+  const unsafe=error=>error.safeToRetryWithoutCanvasRead===false
+  const svg={mimeType:'image/svg+xml',svg:'<svg/>',name:'SVG'}
+  const raster={mimeType:'image/png',data:'AQ==',name:'Raster'}
+  await assert.rejects(f.runtime.run('import_scene',{nodes:[{type:'unsupported'}]}),safe)
+  await assert.rejects(f.runtime.run('import_scene',{nodes:[{type:'FRAME'},{type:'unsupported'}]}),unsafe)
+  await assert.rejects(f.runtime.run('upload_assets',{parentId:'missing',assets:[svg]}),safe)
+  await assert.rejects(f.runtime.run('upload_assets',{assets:[svg,null]}),unsafe)
+  f.figma.createRectangle=()=>{throw Error('Rectangle creation failed')}
+  await assert.rejects(f.runtime.run('upload_assets',{assets:[raster]}),unsafe)
+  await assert.rejects(f.runtime.run('upload_assets',{nodeIds:[target.id],assets:[{...raster,data:''}]}),safe)
+  Object.defineProperty(target,'fills',{get:()=>[],set(){throw Error('Fill write failed')}})
+  await assert.rejects(f.runtime.run('upload_assets',{nodeIds:[target.id],assets:[raster]}),unsafe)
+  await assert.rejects(f.runtime.run('set_local_component_links',{nodeId:'missing',links:[]}),safe)
+  target.setPluginData=()=>{throw Error('Plugin data write failed')}
+  await assert.rejects(f.runtime.run('set_local_component_links',{nodeId:target.id,links:[]}),unsafe)
 })
 test('scene/context/variables/assets and local links return real fixture state',async()=>{
   const f=await fixtureRuntime(),scene=await f.runtime.run('import_scene',{nodes:[{type:'FRAME',props:{name:'Card',layoutMode:'VERTICAL'},children:[{type:'TEXT',props:{characters:'Heading',fontName:{family:'Inter',style:'Regular'}}}]}]})

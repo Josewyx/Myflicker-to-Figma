@@ -48,6 +48,7 @@
       if(paint.scaleMode==='TILE'&&!paint.scalingFactor)paint.scalingFactor=1
       for(const key of Object.keys(paint))if(paint[key]===undefined)delete paint[key]
       fills.splice(index,index<fills.length?1:0,paint)
+      runtime.mutationEntered=true
       node.fills=fills
       changed.push({nodeId:node.id,imageHash:image.hash,fillIndex:index,scaleMode:paint.scaleMode})
     }

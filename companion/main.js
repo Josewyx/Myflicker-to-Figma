@@ -1,10 +1,11 @@
-/* Generated entry is built by scripts/check.mjs from runtime.js and this file. */
-figma.showUI(__html__, { width: 300, height: 210, themeColors: true })
+/* Entry appended by scripts/build-companion.mjs. */
+const {width = 300, height = 210, minHeight = 158, maxHeight = 520} = globalThis.DSH_FIGMA_BOOTSTRAP?.ui ?? {}
+figma.showUI(__html__, {width, height, themeColors: true})
 const runtime = new globalThis.DshFigmaRuntime(figma, {onProgress: nodes => figma.ui.postMessage({type:'progress',nodes})})
 let busy = false
 figma.ui.onmessage = async message => {
   if (message.type === 'resize') {
-    if (Number.isFinite(message.height)) figma.ui.resize(300, Math.max(158, Math.min(520, Math.round(message.height))))
+    if (Number.isFinite(message.height)) figma.ui.resize(width, Math.max(minHeight, Math.min(maxHeight, Math.round(message.height))))
     return
   }
   if (message.type === 'describe') {

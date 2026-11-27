@@ -87,3 +87,20 @@ test('local read-only motion collections fail before earlier creation statements
   assert.doesNotThrow(()=>preflightScript('const data={};data.animationStyles=[];return data;'))
   assert.doesNotThrow(()=>preflightScript("const n=await figma.getNodeByIdAsync('1:2');n.applyManualKeyframeTrack({type:'PROPERTY',name:'OPACITY'},{keyframes:[]});"))
 })
+test('legacy node lookups are rewritten only where await is legal',()=>{
+  for(const code of [
+    'return ["1:2"].map(id=>figma.getNodeById(id));',
+    'const api=figma; return ["1:2"].filter(id=>api["getNodeById"](id));',
+    '["1:2"].forEach(function(id){ figma.getNodeById(id); });',
+    'function get(id){\n return figma.getNodeById(id);\n}',
+    'async function get(id=figma.getNodeById("1:2")){ return id; }',
+  ]) assert.throws(()=>preflightScript(code),error=>error.diagnostic?.code==='FIGMA_ASYNC_GET_NODE_BY_ID'&&error.diagnostic.line===code.slice(0,code.indexOf('getNodeById')).split('\n').length&&/No script ran/.test(error.diagnostic.hint))
+  assert.equal(preflightScript('const api=figma; return api["getNodeById"]("1:2");'),'const api=figma; return (await api["getNodeByIdAsync"]("1:2"));')
+  assert.match(preflightScript('async function get(id){ return figma.getNodeById(id); }'),/await figma\.getNodeByIdAsync/)
+  for(const code of [
+    'return things.map(x=>x.getNodeById("local"));',
+    'function sync(figma){ return figma.getNodeById("local"); }',
+    'function sync(){ const figma=custom; return figma.getNodeById("local"); }',
+    'let api=figma; api=custom; return [1].map(id=>api.getNodeById(id));',
+  ]) assert.equal(preflightScript(code),code)
+})

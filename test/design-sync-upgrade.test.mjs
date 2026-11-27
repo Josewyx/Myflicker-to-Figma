@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {mkdtemp,readFile,writeFile,symlink,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
-import {designSync} from '../lib/design-sync.mjs'
+import {join,win32} from 'node:path'
+import {designSync,inside} from '../lib/design-sync.mjs'
 const snapshot=(text='old')=>({node:{id:'1:1',type:'FRAME',children:[{id:'1:2',type:'TEXT',characters:text}],childCount:1},complete:true})
 async function workspace(t){const root=await mkdtemp(join(tmpdir(),'dsh-diff-'));t.after(()=>rm(root,{recursive:true,force:true}));return root}
 const args=(workspace,more={})=>({workspace,fileKey:'file-a',nodeId:'1:1',snapshot:snapshot(),...more})
@@ -72,4 +72,11 @@ test('design snapshots reject symlinked store and baseline files',async t=>{
  await assert.rejects(designSync(args(w,{action:'create'})),/real workspace directory/)
  const v=await workspace(t),saved=await designSync(args(v,{action:'create'}));await rm(saved.path);await writeFile(join(outside,'x'),'{}');await symlink(join(outside,'x'),saved.path)
  await assert.rejects(designSync(args(v)),/Invalid or oversized/)
+})
+
+test('workspace containment rejects Win32 parent and sibling escapes',()=>{
+ const root='C:\\workspace\\project'
+ assert.equal(inside(root,'C:\\workspace\\project\\src\\Button.tsx',win32),true)
+ assert.equal(inside(root,'C:\\workspace\\project-sibling\\Button.tsx',win32),false)
+ assert.equal(inside(root,'C:\\workspace\\outside\\Button.tsx',win32),false)
 })

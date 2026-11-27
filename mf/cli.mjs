@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import {readFile,writeFile,mkdir} from 'node:fs/promises'
-import {resolve,join} from 'node:path'
+import {readFile} from 'node:fs/promises'
+import {resolve} from 'node:path'
 import {HubClient,ensureHub,hubRequest} from './client.mjs'
 import {TOOLS} from './tools.mjs'
 import {configuration} from './config.mjs'
-import {bridgeToken} from '../lib/storage.mjs'
+import {agentToken} from '../lib/storage.mjs'
+import {saveAssets} from '../lib/assets.mjs'
 
 const command=process.argv[2]??'help',args=process.argv.slice(3)
 async function main(){
@@ -14,7 +15,7 @@ async function main(){
   if(command==='mcp'){const {startMcp}=await import('./mcp.mjs');await startMcp();return}
   if(command==='list-tools'){console.log(JSON.stringify(TOOLS,null,2));return}
   if(command==='stop'||command==='restart'){
-    const config=configuration(),token=await bridgeToken(config.home)
+    const config=configuration(),token=await agentToken(config.home)
     try{await hubRequest(config,token,'shutdown');console.log('Local bridge stopped. Rerun the Figma companion and explicitly reselect its document.')}catch(e){if(e.cause?.code!=='ECONNREFUSED')throw e;console.log('Local bridge is not running.')}
     if(command==='restart'){await new Promise(r=>setTimeout(r,200));await ensureHub(config);console.log('Local bridge restarted.')}
     return
@@ -44,16 +45,17 @@ async function main(){
     }else result=await client.call(command==='setup'?'figma_setup':command==='connect'?'figma_connect':'figma_status',command==='status'?{compact:true}:{})
     const images=result.content?.filter(b=>b.type==='image')??[]
     if(images.length){
-      const dir=resolve('.figma','screenshots');await mkdir(dir,{recursive:true})
-      for(let i=0;i<images.length;i++){const file=join(dir,`${Date.now()}-${i}.png`);await writeFile(file,Buffer.from(images[i].data,'base64'));images[i].path=file;delete images[i].data}
+      const existing=command==='call-tool'&&args[0]==='get_screenshot'?result.structuredContent?.files:null
+      const files=Array.isArray(existing)&&existing.length===images.length?existing:await saveAssets(process.env.MF_FIGMA_WORKSPACE??process.cwd(),images.map((image,index)=>({...image,name:image.name??`image-${index+1}.bin`})))
+      for(let i=0;i<images.length;i++){images[i].path=files[i].path;delete images[i].data}
     }
     if(['setup','connect','status'].includes(command)&&!args.includes('--json')){
       const value=result.structuredContent
       if(result.isError)throw new Error(value.error)
       console.log(value.connected||value.documents?.length?'Figma 已连接，可以回到 MF 继续操作。':'等待 Figma 配套插件运行。')
-      console.log('连接向导：'+value.setupUrl)
+      if(value.setupUrl!==null)console.log('连接向导：'+value.setupUrl)
       if(command==='setup')console.log('首次导入后，在目标文件运行 Myflicker-to-Figma；窗口可收起，不要关闭。')
-      if(args.includes('--open')){const {openLocal}=await import('./platform.mjs');openLocal(value.setupUrl)}
+      if(args.includes('--open')&&value.setupUrl!==null){const {openLocal}=await import('./platform.mjs');openLocal(value.setupUrl)}
     }else console.log(JSON.stringify(result,null,2))
     if(result.isError)process.exitCode=1
   }finally{await client.close()}

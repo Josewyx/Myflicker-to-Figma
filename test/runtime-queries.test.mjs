@@ -253,3 +253,16 @@ test('asset exports contribute export duration without becoming image attachment
   assert.equal(result.metrics.images.length,0);assert.equal(result.metrics.imageCount,0)
   assert.ok(result.metrics.exportMs>=5)
 })
+test('source image export bounds traversal across roots and keeps the default response shape',async()=>{
+  const f=await fixtureRuntime(),root=f.figma.createFrame(),child=f.figma.createRectangle()
+  root.appendChild(child);root.findAll=()=>{throw Error('Unexpected unbounded traversal')}
+  child.fills=[{type:'IMAGE',imageHash:'first'},{type:'IMAGE',imageHash:'first'}]
+  const args={nodeId:root.id,includeOriginalImages:true}
+  await assert.rejects(f.runtime.run('download_assets',{...args,maxNodes:1}),/exceeds maxNodes/)
+  const {assets,value}=await f.runtime.run('download_assets',{...args,maxNodes:2})
+  assert.deepEqual(JSON.parse(JSON.stringify(value)),{exportCount:2})
+  assert.equal(assets[1].name,'first.bin')
+  await assert.rejects(f.runtime.run('download_assets',{nodeIds:[root.id,child.id],includeOriginalImages:true,maxNodes:2}),/exceeds maxNodes/)
+  const detailed=await f.runtime.run('download_assets',{...args,maxNodes:2,respectExportSettings:true})
+  assert.equal(detailed.value.mapping[1].role,'original')
+})

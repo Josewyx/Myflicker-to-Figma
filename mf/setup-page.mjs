@@ -1,5 +1,7 @@
 import {readFile} from 'node:fs/promises'
 import {randomBytes,timingSafeEqual} from 'node:crypto'
+import {homedir} from 'node:os'
+import {basename} from 'node:path'
 import {connectionHealth} from './connection-health.mjs'
 import {prepareMfCompanion} from './companion.mjs'
 import {openLocal,findDesktopApp} from './platform.mjs'
@@ -24,11 +26,12 @@ export function createSetupPage({hub,reveal=openLocal,launchFigma=async()=>{
       const bytes=await readFile(new URL(guideImages.get(req.url),import.meta.url))
       res.writeHead(200,{'content-type':'image/png','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(bytes);return
     }
-    if(req.method==='GET'&&(req.url==='/setup'||req.url==='/setup/'))return send(res,200,html,true)
+    if(req.method==='GET'&&(req.url==='/setup'||req.url==='/setup/'))return send(res,200,html.replace('__MF_NONCE__',nonce),true)
     if(req.method==='GET'&&req.url==='/setup/status'){
       if(!hub.companion)return send(res,503,{error:'Preparing local connection'})
       const documents=hub.list(),health=await connectionHealth(hub)
-      return send(res,200,{health,version:hub.status().version,platform:process.platform,arch:process.arch,connected:documents.length>0,documentCount:documents.length,documentNames:documents.map(d=>d.name),manifest:hub.companion.importManifest??hub.companion.manifest,importFolderName:hub.companion.importFolder?.split('/').pop()??null,actionNonce:nonce})
+      const manifest=hub.companion.importManifest??hub.companion.manifest
+      return send(res,200,{health,version:hub.status().version,platform:process.platform,arch:process.arch,connected:documents.length>0,documentCount:documents.length,documentNames:documents.map(d=>d.name),manifest:manifest.replaceAll(homedir(),'~'),importFolderName:basename(hub.companion.importFolder??'')||null})
     }
     if(req.method==='POST'&&['/setup/reveal','/setup/open-figma','/setup/repair'].includes(req.url)){
       if(!String(req.headers['content-type']??'').startsWith('application/json'))return send(res,415,{error:'JSON required'})

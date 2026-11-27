@@ -5,7 +5,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {request as httpRequest} from 'node:http'
 import {MfHub} from '../../mf/hub.mjs'
-import {bridgeToken} from '../../lib/storage.mjs'
+import {agentToken,bridgeToken,peerProof} from '../../lib/storage.mjs'
+import {hubRequest} from '../../mf/client.mjs'
 import {connect,request,runJob,fixtureRuntime,PNG} from '../fixtures.mjs'
 
 async function setup(t){
@@ -13,9 +14,11 @@ async function setup(t){
   await mkdir(workspace)
   const hub=await new MfHub({home,port:0,token:await bridgeToken(home),timeoutMs:2000}).initialize()
   t.after(async()=>{await hub.close();await rm(home,{recursive:true,force:true})})
-  const open=async()=>{const r=await request(hub,'/mf/open',{workspace});assert.equal(r.status,200);return (await r.json()).clientId}
-  const call=async(id,name,args={},signal)=>{const r=await request(hub,'/mf/call',{clientId:id,name,arguments:args},{signal});assert.equal(r.status,200);return r.json()}
-  return {home,workspace,hub,open,call}
+  const token=await agentToken(home)
+  const agent=(path,data,options={})=>request(hub,path,data,{...options,headers:{authorization:`Bearer ${token}`,'content-type':'application/json',...options.headers}})
+  const open=async()=>{const r=await agent('/mf/open',{workspace});assert.equal(r.status,200);return (await r.json()).clientId}
+  const call=async(id,name,args={},signal)=>{const r=await agent('/mf/call',{clientId:id,name,arguments:args},{signal});assert.equal(r.status,200);return r.json()}
+  return {home,workspace,hub,open,call,agent,token}
 }
 async function taskFor(call,client,id){
   const r=await call(client,'create_session',{fileKey:`local:${id}`,description:'Integration test'})
@@ -24,7 +27,7 @@ async function taskFor(call,client,id){
 }
 
 test('paired companion is private, MF branded, and local endpoints reject unauthenticated/browser calls',async t=>{
-  const {hub,open,call}=await setup(t),client=await open()
+  const {hub,home,open,call,agent,token}=await setup(t),client=await open()
   const setupResult=await call(client,'figma_setup')
   const manifest=JSON.parse(await readFile(setupResult.structuredContent.manifest,'utf8'))
   assert.equal(manifest.name,'Myflicker-to-Figma')
@@ -32,13 +35,24 @@ test('paired companion is private, MF branded, and local endpoints reject unauth
   assert.equal((await stat(setupResult.structuredContent.manifest)).mode&0o777,0o600)
   const raw=await readFile(join(setupResult.structuredContent.folder,'code.js'),'utf8')
   assert.ok(raw.includes(hub.token));assert.ok(!JSON.stringify(setupResult).includes(hub.token))
+  assert.ok(!raw.includes(token));assert.equal((await stat(join(home,'figma','agent-token'))).mode&0o777,0o600)
+  assert.equal((await stat(join(home,'figma','plugin-id'))).mode&0o777,0o600)
   const pairedUI=await readFile(join(setupResult.structuredContent.folder,'ui.html'),'utf8')
   assert.ok(pairedUI.includes('id="compact"'));assert.ok(!pairedUI.includes('data:image'))
   assert.equal((await request(hub,'/mf/health',{}, {headers:{authorization:'Bearer wrong'}})).status,401)
-  assert.equal((await request(hub,'/mf/health',{}, {headers:{authorization:`Bearer ${hub.token}`,origin:'https://www.figma.com'}})).status,403)
+  assert.equal((await request(hub,'/mf/health',{})).status,401)
+  assert.equal((await agent('/connect',{})).status,401)
+  assert.equal((await agent('/mf/health',{}, {headers:{origin:'https://www.figma.com'}})).status,403)
+  const nonce='b'.repeat(64)
+  for(const [path,secret] of [['/mf/hello',token],['/hello',hub.token]]){
+    const r=await request(hub,path,{nonce},{headers:{'content-type':'application/json'}})
+    assert.equal(r.status,200);assert.equal((await r.json()).proof,peerProof(secret,nonce))
+  }
+  const rejected=await agent('/mf/open',{workspace:'/'})
+  assert.equal(rejected.status,400);assert.equal((await rejected.json()).code,'WORKSPACE_ROOT_REJECTED')
   // Node fetch rewrites Host, so use raw HTTP to actually exercise host validation.
   const hostile=await new Promise((resolve,reject)=>{
-    const req=httpRequest({hostname:'127.0.0.1',port:hub.port,path:'/mf/health',method:'POST',headers:{authorization:`Bearer ${hub.token}`,host:'evil.test'}},res=>{res.resume();resolve(res.statusCode)})
+    const req=httpRequest({hostname:'127.0.0.1',port:hub.port,path:'/mf/health',method:'POST',headers:{authorization:`Bearer ${token}`,host:'evil.test'}},res=>{res.resume();resolve(res.statusCode)})
     req.on('error',reject);req.end('{}')
   })
   assert.equal(hostile,403)
@@ -176,4 +190,100 @@ test('old companion writes fail before dispatch and invented tools/arguments giv
  assert.equal(unknown.structuredContent.code,'UNKNOWN_TOOL');assert.match(unknown.structuredContent.error,/use_figma/)
  const invalid=await call(client,'figma_connect',{force:true,allowAssistantBinding:true})
  assert.equal(invalid.structuredContent.code,'INVALID_ARGUMENTS');assert.match(invalid.structuredContent.error,/waitSeconds/)
+})
+
+test('read-only postprocessing errors stay retry-safe, oversized requests return 413, and run_steps propagates errors and pending lock',async t=>{
+ const {hub,open,call,token}=await setup(t),client=await open(),id=await connect(hub,'Postprocess',8),f=await fixtureRuntime()
+ const frame=f.figma.createFrame();f.page.appendChild(frame)
+ const diff=call(client,'design_diff',{nodeId:frame.id,action:'update',expectedRevision:'wrong'})
+ await runJob(hub,id,f.runtime)
+ const diffOut=await diff
+ assert.equal(diffOut.isError,true);assert.equal(diffOut.structuredContent.safeToRetryWithoutCanvasRead,true)
+ assert.equal(diffOut.structuredContent.hostState,'failed');assert.equal(diffOut.structuredContent.canvasState,'read-only')
+ assert.equal(hub.documents.get(id).uncertain,false)
+ const tooLarge=await new Promise((resolve,reject)=>{
+  const req=httpRequest({hostname:'127.0.0.1',port:hub.port,path:'/mf/call',method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json','content-length':String(25*1024*1024)}},res=>{let text='';res.setEncoding('utf8');res.on('data',c=>text+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}))})
+  req.on('error',reject);req.end('{}')
+ })
+ assert.equal(tooLarge.status,413);assert.equal(tooLarge.body.code,'REQUEST_TOO_LARGE')
+ const steps=call(client,'run_steps',{action:'start',taskKey:'fail-sel',steps:[{tool:'use_figma',args:{code:'return 1'}}]})
+ const poll=await (await request(hub,'/poll',{connectionId:id})).json()
+ assert.equal(poll.method,'get_selection')
+ assert.equal(hub.clients.get(client).pending,2)
+ const switched=await call(client,'figma_select_document',{connectionId:id})
+ assert.equal(switched.isError,true);assert.match(switched.structuredContent.error,/in-flight operations/)
+ await request(hub,'/result',{connectionId:id,id:poll.id,ok:false,error:'Selection unavailable'})
+ const stepOut=await steps
+ assert.equal(stepOut.isError,true);assert.equal(hub.clients.get(client).pending,0)
+})
+
+test('idempotency and step tasks survive real hub restart on durable fileKey, skip readOnly, and refuse caching unknown timeouts',async t=>{
+ const home=await mkdtemp(join(tmpdir(),'mf-restart-')),workspace=join(home,'workspace');await mkdir(workspace)
+ t.after(()=>rm(home,{recursive:true,force:true}))
+ const connectKey=async(hub,fileKey)=>{
+  const r=await request(hub,'/connect',{name:'Durable file',editorType:'figma',fileKey,fileKeyVerified:true,featureVersion:8})
+  return (await r.json()).connectionId
+ }
+ const hub1=await new MfHub({home,port:0,token:await bridgeToken(home),timeoutMs:80}).initialize()
+ const tok1=await agentToken(home),c1=(await (await request(hub1,'/mf/open',{workspace},{headers:{authorization:`Bearer ${tok1}`}})).json()).clientId
+ const call1=(name,args={})=>request(hub1,'/mf/call',{clientId:c1,name,arguments:args},{headers:{authorization:`Bearer ${tok1}`}}).then(r=>r.json())
+ const doc1=await connectKey(hub1,'DurableFile123'),f=await fixtureRuntime()
+ const ro=call1('use_figma',{fileKey:'DurableFile123',description:'ro',readOnly:true,idempotencyKey:'ro-key',code:'return 7'})
+ await runJob(hub1,doc1,f.runtime)
+ assert.equal((await ro).structuredContent.result,7)
+ assert.equal(hub1.idempotency.active.size,0)
+ const {readdir}=await import('node:fs/promises')
+ assert.deepEqual(await readdir(join(home,'figma','requests')).catch(()=>[]),[])
+ const idem=call1('use_figma',{fileKey:'DurableFile123',description:'create',idempotencyKey:'k1',code:'const n=figma.createFrame();figma.currentPage.appendChild(n);return {id:n.id}'})
+ await runJob(hub1,doc1,f.runtime);const idem1=await idem;assert.ok(!idem1.isError)
+ const timeoutCall=call1('use_figma',{fileKey:'DurableFile123',description:'hang',idempotencyKey:'hang-key',code:'return 1'})
+ await request(hub1,'/poll',{connectionId:doc1})
+ const timed=await timeoutCall;assert.equal(timed.isError,true);assert.equal(timed.structuredContent.executionState,'unknown')
+ await hub1.close()
+ const hub2=await new MfHub({home,port:0,token:await bridgeToken(home),timeoutMs:2000}).initialize()
+ t.after(()=>hub2.close())
+ const c2=(await (await request(hub2,'/mf/open',{workspace},{headers:{authorization:`Bearer ${tok1}`}})).json()).clientId
+ const call2=(name,args={})=>request(hub2,'/mf/call',{clientId:c2,name,arguments:args},{headers:{authorization:`Bearer ${tok1}`}}).then(r=>r.json())
+ const doc2=await connectKey(hub2,'DurableFile123')
+ const replay=await call2('use_figma',{fileKey:'DurableFile123',description:'create',idempotencyKey:'k1',code:'const n=figma.createFrame();figma.currentPage.appendChild(n);return {id:n.id}'})
+ assert.deepEqual(replay.structuredContent.result,idem1.structuredContent.result)
+ assert.equal(hub2.documents.get(doc2).queue.length,0)
+ const hangRetry=await call2('use_figma',{fileKey:'DurableFile123',description:'hang',idempotencyKey:'hang-key',code:'return 1'})
+ assert.equal(hangRetry.isError,true);assert.match(hangRetry.structuredContent.error,/no retained final result/)
+ assert.ok(hangRetry.structuredContent.operationId)
+ const stepList=[{tool:'use_figma',args:{code:'return {id:"step1"}'}},{tool:'use_figma',args:{code:'return {id:"step2"}'}}]
+ const hub3=await new MfHub({home,port:0,token:await bridgeToken(home),timeoutMs:2000}).initialize()
+ t.after(()=>hub3.close())
+ const doc3=await connectKey(hub3,'StepFile999'),c3=(await (await request(hub3,'/mf/open',{workspace},{headers:{authorization:`Bearer ${tok1}`}})).json()).clientId
+ const call3=(name,args={})=>request(hub3,'/mf/call',{clientId:c3,name,arguments:args},{headers:{authorization:`Bearer ${tok1}`}}).then(r=>r.json())
+ const startP=call3('run_steps',{action:'start',taskKey:'durable-steps',steps:stepList,maxSteps:1})
+ await runJob(hub3,doc3,f.runtime);await runJob(hub3,doc3,f.runtime)
+ const started=await startP;assert.equal(started.structuredContent.progress.completed,1)
+ await hub3.close()
+ const hub4=await new MfHub({home,port:0,token:await bridgeToken(home),timeoutMs:2000}).initialize()
+ t.after(()=>hub4.close())
+ const doc4=await connectKey(hub4,'StepFile999'),c4=(await (await request(hub4,'/mf/open',{workspace},{headers:{authorization:`Bearer ${tok1}`}})).json()).clientId
+ const call4=(name,args={})=>request(hub4,'/mf/call',{clientId:c4,name,arguments:args},{headers:{authorization:`Bearer ${tok1}`}}).then(r=>r.json())
+ const resP=call4('run_steps',{action:'resume',taskId:started.structuredContent.taskId,resumeToken:started.structuredContent.resumeToken,maxSteps:1})
+ await runJob(hub4,doc4,f.runtime);await runJob(hub4,doc4,f.runtime)
+ const resumed=await resP;assert.equal(resumed.structuredContent.state,'completed');assert.equal(resumed.structuredContent.progress.completed,2)
+})
+
+test('hubRequest enforces dual tokens and hostOnly tools track client.pending',async t=>{
+ const {hub,home,workspace,open,call}=await setup(t),client=await open()
+ await assert.rejects(hubRequest({...hub.config,port:hub.port},await bridgeToken(home),'shutdown'),{code:'INCOMPATIBLE_BRIDGE'})
+ assert.equal((await call(client,'figma_status')).isError,undefined)
+ const entry=hub.clients.get(client)
+ let pendingCount=entry.pending,peakPending=0
+ Object.defineProperty(entry,'pending',{configurable:true,enumerable:true,get(){return pendingCount},set(v){pendingCount=v;if(v>peakPending)peakPending=v}})
+ await writeFile(join(workspace,'Button.tsx'),'export function Button(){return null}')
+ const indexed=await call(client,'project_index',{})
+ assert.equal(indexed.isError,undefined)
+ assert.equal(peakPending,1)
+ assert.equal(entry.pending,0)
+ peakPending=0
+ const badRecipe=await call(client,'local_recipes',{action:'save',name:'bad',code:'const x = ;'})
+ assert.equal(badRecipe.isError,true)
+ assert.equal(peakPending,1)
+ assert.equal(entry.pending,0)
 })

@@ -681,6 +681,7 @@
       if(paint.scaleMode==='TILE'&&!paint.scalingFactor)paint.scalingFactor=1
       for(const key of Object.keys(paint))if(paint[key]===undefined)delete paint[key]
       fills.splice(index,index<fills.length?1:0,paint)
+      runtime.mutationEntered=true
       node.fills=fills
       changed.push({nodeId:node.id,imageHash:image.hash,fillIndex:index,scaleMode:paint.scaleMode})
     }
@@ -1515,12 +1516,21 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
 ;(function(scope){
  const denied=new Set(['constructor','prototype','__proto__','caller','callee','arguments','__defineGetter__','__defineSetter__','__lookupGetter__','__lookupSetter__'])
  const nativeReads=new Set(['getNodeByIdAsync','getLocalPaintStylesAsync','getLocalTextStylesAsync','getLocalEffectStylesAsync','getLocalGridStylesAsync','listAvailableFontsAsync','getLocalVariablesAsync','getLocalVariableCollectionsAsync','getVariableByIdAsync','getVariableCollectionByIdAsync','getCSSAsync','getMainComponentAsync','getPluginData','getPluginDataKeys','getSharedPluginData','getSharedPluginDataKeys','getRangeFontName','getRangeFontSize','getStyledTextSegments','getAvailableLibraryVariableCollectionsAsync'])
- function readonlyFacade(figma){
+ function readonlyFacade(figma,budget){
   const cache=new WeakMap()
   const wrap=value=>{
-   if(!value||typeof value!=='object')return value
-   if(Array.isArray(value))return value.map(wrap)
+   if(!value||typeof value!=='object')return budget.scalar(value)
    if(cache.has(value))return cache.get(value)
+   if(Array.isArray(value)){
+    budget.array(value.length)
+    const copy=[]
+    cache.set(value,copy)
+    for(const item of value)copy.push(wrap(item))
+    // Keep separate snapshots so local array edits never change later native reads.
+    cache.delete(value)
+    return copy
+   }
+   budget.allocate(64)
    const proxy=new Proxy({}, {get(_,key){
     if(denied.has(key))throw Error('Restricted property in readOnly script')
     const v=value[key]
@@ -1534,59 +1544,305 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
   }
   return wrap(figma)
  }
+ function allocationBudget(){
+  const maxString=1024*1024,maxArray=10000,maxAllocation=16*1024*1024
+  let allocated=0
+  const fail=()=>{throw Error('readOnly script exceeded its allocation limit')}
+  const allocate=bytes=>{allocated+=bytes;if(allocated>maxAllocation)fail()}
+  const checkString=length=>{if(length>maxString)fail()}
+  const string=length=>{checkString(length);allocate(length*2)}
+  const array=(length,added)=>{if(length>maxArray)fail();allocate(added===undefined?32+length*8:added*8)}
+  const scalar=value=>{if(typeof value==='string')string(value.length);return value}
+  return {allocate,string,checkString,array,scalar,fail}
+ }
  async function execute(figma,program){
   if(program?.type!=='Program')throw Error('Missing validated read-only program; update both host and companion')
-  const funcs=new WeakSet(),maxSteps=100000;let steps=0
-  const globals=Object.assign(Object.create(null),{figma:readonlyFacade(figma),undefined,NaN,Infinity,Math:Object.fromEntries(Object.getOwnPropertyNames(Math).filter(k=>!denied.has(k)).map(k=>[k,Math[k]])),JSON:{parse:JSON.parse,stringify:JSON.stringify},Object:{keys:Object.keys,values:Object.values,entries:Object.entries,fromEntries:Object.fromEntries},Array:{isArray:Array.isArray},Number:{isFinite:Number.isFinite,isInteger:Number.isInteger},String:v=>String(v),Boolean:v=>Boolean(v),Error:message=>Error(message)})
-  const env=(parent)=>({values:Object.create(null),parent}),root=env(null);Object.assign(root.values,globals)
+  const funcs=new WeakSet(),shortCircuit=Symbol(),maxSteps=100000,budget=allocationBudget()
+  let steps=0
+  const step=()=>{if(++steps>maxSteps)throw Error('readOnly script exceeded 100000 interpreter steps')}
+  const append=(array,item)=>{budget.array(array.length+1,1);array.push(item)}
+  const join=(items,separator,ancestors=new Set())=>{
+   if(ancestors.has(items))return ''
+   if(ancestors.size>=100)budget.fail()
+   ancestors.add(items)
+   const parts=[]
+   let size=separator.length*Math.max(0,items.length-1)
+   budget.string(size)
+   for(const item of items){
+    const part=item==null?'':asString(item,ancestors)
+    size+=part.length
+    budget.checkString(size)
+    append(parts,part)
+   }
+   ancestors.delete(items);budget.string(size)
+   return parts.join(separator)
+  }
+  const asString=(value,ancestors)=>Array.isArray(value)?join(value,',',ancestors):budget.scalar(String(value))
+  const concat=(a,b)=>{budget.string(a.length+b.length);return a+b}
+  const plus=(a,b)=>typeof a==='string'||typeof b==='string'?concat(asString(a),asString(b)):a+b
+  // Count containers and serialized size before JSON expands repeated references.
+  function measure(value,ancestors=new Set(),measuredArrays=new WeakMap()){
+   step()
+   if(typeof value==='string'){budget.string(value.length);return JSON.stringify(value).length}
+   if(!value||typeof value!=='object')return JSON.stringify(value)?.length??4
+   if(ancestors.has(value)||ancestors.size>=100)throw Error('Cannot serialize circular or deeply nested readOnly values')
+   if(funcs.has(value))throw Error('Cannot serialize a readOnly function')
+   if(typeof value.toJSON==='function')throw Error('Custom toJSON methods are unavailable in readOnly mode')
+   if(measuredArrays.has(value))return measuredArrays.get(value)
+   ancestors.add(value)
+   let size=2
+   if(Array.isArray(value)){
+    budget.array(value.length)
+    for(const item of value){size+=measure(item,ancestors,measuredArrays)+1;budget.checkString(size)}
+    measuredArrays.set(value,size)
+   }else{
+    const keys=Object.keys(value);budget.array(keys.length)
+    for(const key of keys){size+=measure(key,ancestors,measuredArrays)+measure(value[key],ancestors,measuredArrays)+2;budget.checkString(size)}
+   }
+   ancestors.delete(value)
+   return size
+  }
+  const stringify=(value,replacer,space)=>{
+   if(replacer!==undefined&&replacer!==null||space!==undefined)throw Error('readOnly JSON.stringify accepts only the value')
+   budget.string(measure(value))
+   return JSON.stringify(value)
+  }
+  const parse=value=>{
+   const decoded=JSON.parse(asString(value));measure(decoded);return decoded
+  }
+  const objectList=(method,value)=>{
+   if(typeof value==='string')budget.array(value.length,0)
+   const keys=Object.keys(value);budget.array(keys.length)
+   if(method==='keys')return keys
+   if(method==='values')return keys.map(key=>value[key])
+   budget.allocate(keys.length*16)
+   return keys.map(key=>[key,value[key]])
+  }
+  const fromEntries=entries=>{
+   if(!Array.isArray(entries))throw Error('readOnly Object.fromEntries requires an array')
+   budget.array(entries.length)
+   budget.allocate(entries.length*64)
+   return Object.fromEntries(entries.map(entry=>[asString(get(entry,0)),get(entry,1)]))
+  }
+  const coerceArray=value=>Array.isArray(value)?asString(value):value
+  const numeric=value=>Number(coerceArray(value))
+  const math=Object.fromEntries(Object.getOwnPropertyNames(Math).map(key=>[key,typeof Math[key]==='function'?(...args)=>Math[key](...args.map(coerceArray)):Math[key]]))
+  const globals=Object.assign(Object.create(null),{figma:readonlyFacade(figma,budget),undefined,NaN,Infinity,Math:math,JSON:{parse,stringify},Object:{keys:v=>objectList('keys',v),values:v=>objectList('values',v),entries:v=>objectList('entries',v),fromEntries},Array:{isArray:Array.isArray},Number:{isFinite:Number.isFinite,isInteger:Number.isInteger},String:(v='')=>asString(v),Boolean:v=>Boolean(v),Error:message=>Error(message===undefined?undefined:asString(message))})
+  const env=parent=>{budget.allocate(64);return {values:Object.create(null),parent}}
+  const root=env(null);Object.assign(root.values,globals)
   const find=(e,key)=>Object.hasOwn(e.values,key)?e:e.parent?find(e.parent,key):null
   const read=(e,key)=>{const owner=find(e,key);if(!owner)throw Error('Unknown identifier in readOnly script: '+key);return owner.values[key]}
   const write=(e,key,value)=>{const owner=find(e,key);if(!owner||owner===root)throw Error('Cannot assign a global in readOnly script');owner.values[key]=value;return value}
   const keyOf=async(n,e)=>n.computed?await value(n.property,e):n.property.name
-  const get=(object,key)=>{if(denied.has(String(key))||typeof key!=='string'&&typeof key!=='number')throw Error('Restricted property in readOnly script');if(funcs.has(object))throw Error('Functions are opaque in readOnly scripts');if(object==null)throw Error('Cannot read '+String(key)+' of '+object);return object[key]}
-  async function invoke(fn,args){
+  const get=(object,key)=>{
+   if(typeof key!=='string'&&typeof key!=='number'||denied.has(String(key)))throw Error('Restricted property in readOnly script')
+   if(funcs.has(object)||typeof object==='function')throw Error('Functions are opaque in readOnly scripts')
+   if(object==null)throw Error('Cannot read '+String(key)+' of '+object)
+   const member=object[key]
+   if(typeof member!=='function')return member
+   if(Array.isArray(object))return (...args)=>arrayMethod(object,key,args)
+   if(typeof object==='string')return (...args)=>stringMethod(object,key,args)
+   return member
+  }
+  async function invoke(fn,args,receiver){
    if(funcs.has(fn)){const e=env(fn.env);fn.node.params.forEach((p,i)=>e.values[p.name]=args[i]);if(fn.node.body.type==='BlockStatement'){const r=await block(fn.node.body.body,e);return r?.kind==='return'?r.value:undefined}return value(fn.node.body,e)}
    if(typeof fn!=='function')throw Error('Value is not callable in readOnly script')
-   return fn(...args)
+   return fn.apply(receiver,args)
+  }
+  const requireCallback=fn=>{if(!funcs.has(fn)&&typeof fn!=='function')throw Error('Value is not callable in readOnly script')}
+  function flatten(array,depth,output){
+   if(depth>0&&Array.isArray(array)){
+    for(let i=0;i<array.length;i++)if(i in array){step();flatten(array[i],depth-1,output)}
+   }else append(output,array)
+  }
+  async function sort(items,compare){
+   if(compare!==undefined)requireCallback(compare)
+   budget.array(items.length);budget.array(items.length)
+   const length=items.length
+   let ordered=items.filter(()=>true),scratch=new Array(ordered.length)
+   const before=async(a,b)=>{
+    step()
+    if(a===undefined||b===undefined)return b===undefined
+    return compare===undefined?asString(a)<=asString(b):!(numeric(await invoke(compare,[a,b]))>0)
+   }
+   for(let width=1;width<ordered.length;width*=2){
+    for(let start=0;start<ordered.length;start+=width*2){
+     let left=start,right=Math.min(start+width,ordered.length)
+     const middle=right,end=Math.min(start+width*2,ordered.length)
+     for(let i=start;i<end;i++)scratch[i]=right===end||left<middle&&await before(ordered[left],ordered[right])?ordered[left++]:ordered[right++]
+    }
+    ;[ordered,scratch]=[scratch,ordered]
+   }
+   for(let i=0;i<ordered.length;i++)items[i]=ordered[i]
+   for(let i=ordered.length;i<length;i++)delete items[i]
+   return items
+  }
+  async function arrayMethod(items,key,args){
+   const [first,second]=args
+   switch(key){
+    case 'sort':return sort(items,first)
+    case 'join':return join(items,first===undefined?',':asString(first))
+    case 'toString':case 'toLocaleString':return asString(items)
+    case 'concat':{
+     const output=[]
+     for(const item of [items,...args]){
+      if(!Array.isArray(item)){append(output,item);continue}
+      const start=output.length
+      budget.array(start+item.length,item.length)
+      output.length+=item.length
+      for(let i=0;i<item.length;i++)if(i in item)output[start+i]=item[i]
+     }
+     return output
+    }
+    case 'flat':{
+     const depth=first===undefined?1:numeric(first),output=[]
+     if(depth>99)throw Error('readOnly flat depth exceeds 99')
+     flatten(items,1+Math.max(0,Math.trunc(depth)||0),output)
+     return output
+    }
+    case 'push':case 'unshift':
+     budget.array(items.length+args.length,args.length)
+     return Array.prototype[key].apply(items,args)
+    case 'splice':{
+     const start=numeric(first),index=Number.isNaN(start)?0:start<0?Math.max(0,items.length+Math.trunc(start)):Math.min(items.length,Math.trunc(start))
+     const count=args.length===0?0:args.length===1?items.length-index:Math.min(items.length-index,Math.max(0,Math.trunc(numeric(second))||0))
+     const inserted=Math.max(0,args.length-2)
+     budget.array(items.length-count+inserted,inserted)
+     budget.array(count)
+     return items.splice(index,count,...args.slice(2))
+    }
+    case 'slice':{
+     budget.array(items.length)
+     return items.slice(coerceArray(first),coerceArray(second))
+    }
+    case 'at':return items.at(coerceArray(first))
+    case 'includes':case 'indexOf':case 'lastIndexOf':
+     return args.length<2?items[key](first):items[key](first,coerceArray(second))
+    case 'fill':return items.fill(first,coerceArray(second),coerceArray(args[2]))
+    case 'copyWithin':return items.copyWithin(...args.map(coerceArray))
+    case 'pop':case 'shift':case 'reverse':return items[key]()
+    case 'map':case 'filter':case 'flatMap':case 'find':case 'findIndex':case 'some':case 'every':case 'forEach':case 'reduce':break
+    default:throw Error('Array method '+key+' is unavailable in readOnly mode')
+   }
+   requireCallback(first)
+   const length=items.length,output=[]
+   let accumulator=second,start=0
+   if(key==='reduce'&&args.length<2){
+    while(start<length&&!(start in items))start++
+    if(start===length)throw Error('Reduce of empty array')
+    accumulator=items[start++]
+   }
+   if(key==='map'){budget.array(length);output.length=length}
+   for(let i=start;i<length;i++){
+    step()
+    if(!(i in items)&&key!=='find'&&key!=='findIndex')continue
+    const item=items[i],result=await invoke(first,key==='reduce'?[accumulator,item,i,items]:[item,i,items])
+    if(key==='map')output[i]=result
+    if(key==='filter'&&result)append(output,item)
+    if(key==='flatMap')flatten(result,1,output)
+    if(key==='find'&&result)return item
+    if(key==='findIndex'&&result)return i
+    if(key==='some'&&result)return true
+    if(key==='every'&&!result)return false
+    if(key==='reduce')accumulator=result
+   }
+   if(key==='reduce')return accumulator
+   if(key==='some')return false
+   if(key==='every')return true
+   if(key==='findIndex')return -1
+   if(key==='find'||key==='forEach')return undefined
+   return output
+  }
+  function stringMethod(text,key,args){
+   const [first,second]=args
+   switch(key){
+    case 'repeat':{
+     const count=Math.trunc(numeric(first))
+     if(count<0||count===Infinity)throw Error('Invalid repeat count')
+     budget.string(text.length*(count||0))
+     return text.repeat(count)
+    }
+    case 'padStart':case 'padEnd':{
+     const length=Math.trunc(numeric(first))
+     budget.string(Math.max(text.length,length||0))
+     return text[key](length,second===undefined?undefined:asString(second))
+    }
+    case 'concat':{
+     let output=text
+     for(const arg of args)output=concat(output,asString(arg))
+     return output
+    }
+    case 'split':{
+     const limit=second===undefined?10001:Math.min(10001,numeric(second)>>>0)
+     const output=text.split(first===undefined?undefined:asString(first),limit)
+     budget.array(output.length)
+     for(const item of output)budget.scalar(item)
+     return output
+    }
+    case 'replace':case 'replaceAll':{
+     if(typeof second==='function'||funcs.has(second))throw Error('readOnly string replacement requires text')
+     const search=asString(first),replacement=asString(second)
+     const occurrences=key==='replace'?1:Math.floor(text.length/Math.max(1,search.length))+(search===''?1:0)
+     let contextCopies=0
+     for(let i=0;i<replacement.length;i++)if(replacement[i]==='$'&&(replacement[i+1]==='`'||replacement[i+1]==="'"))contextCopies++
+     budget.checkString(text.length+occurrences*(replacement.length+contextCopies*text.length))
+     return budget.scalar(text[key](search,replacement))
+    }
+    case 'at':case 'charAt':case 'charCodeAt':case 'codePointAt':case 'slice':case 'substring':case 'substr':
+    case 'includes':case 'startsWith':case 'endsWith':case 'indexOf':case 'lastIndexOf':case 'localeCompare':
+    case 'toLowerCase':case 'toUpperCase':case 'trim':case 'trimStart':case 'trimEnd':case 'toString':case 'valueOf':
+     return budget.scalar(text[key](...args.map(coerceArray)))
+    default:throw Error('String method '+key+' is unavailable in readOnly mode')
+   }
   }
   async function value(n,e){
-   if(++steps>maxSteps)throw Error('readOnly script exceeded 100000 interpreter steps')
+   step()
    if(!n)return undefined
    switch(n.type){
-    case 'Literal':return n.value
+    case 'Literal':return budget.scalar(n.value)
     case 'Identifier':return read(e,n.name)
-    case 'ChainExpression':case 'AwaitExpression':return value(n.expression??n.argument,e)
-    case 'MemberExpression':{const object=await value(n.object,e);return n.optional&&object==null?undefined:get(object,await keyOf(n,e))}
-    case 'ArrayExpression':{const a=[];for(const item of n.elements)a.push(await value(item,e));return a}
-    case 'ObjectExpression':{const o=Object.create(null);for(const p of n.properties){const k=p.computed?await value(p.key,e):p.key.name??p.key.value;if(denied.has(String(k)))throw Error('Restricted object key');o[k]=await value(p.value,e)}return o}
+    case 'ChainExpression':{const result=await value(n.expression,e);return result===shortCircuit?undefined:result}
+    case 'AwaitExpression':return value(n.argument,e)
+    case 'MemberExpression':{const object=await value(n.object,e);return object===shortCircuit||n.optional&&object==null?shortCircuit:get(object,await keyOf(n,e))}
+    case 'ArrayExpression':{budget.array(n.elements.length);const a=new Array(n.elements.length);for(let i=0;i<n.elements.length;i++)if(n.elements[i])a[i]=await value(n.elements[i],e);return a}
+    case 'ObjectExpression':{budget.allocate(64+n.properties.length*64);const o=Object.create(null);for(const p of n.properties){const k=p.computed?asString(await value(p.key,e)):p.key.name??p.key.value;if(denied.has(String(k)))throw Error('Restricted object key');o[k]=await value(p.value,e)}return o}
     case 'ArrowFunctionExpression':case 'FunctionExpression':{const f={node:n,env:e};funcs.add(f);return f}
     case 'ConditionalExpression':return await value(n.test,e)?value(n.consequent,e):value(n.alternate,e)
     case 'LogicalExpression':{const a=await value(n.left,e);return n.operator==='&&'?(a?value(n.right,e):a):n.operator==='||'?(a?a:value(n.right,e)):(a??await value(n.right,e))}
-    case 'UnaryExpression':{const a=await value(n.argument,e);if(n.operator==='!')return !a;if(n.operator==='-')return -a;if(n.operator==='+')return +a;if(n.operator==='typeof')return typeof a;if(n.operator==='void')return undefined;throw Error('Unsupported unary operator')}
-    case 'BinaryExpression':{const a=await value(n.left,e),b=await value(n.right,e);switch(n.operator){case '+':return a+b;case '-':return a-b;case '*':return a*b;case '/':return a/b;case '%':return a%b;case '**':return a**b;case '===':return a===b;case '!==':return a!==b;case '==':return a==b;case '!=':return a!=b;case '<':return a<b;case '>':return a>b;case '<=':return a<=b;case '>=':return a>=b;case 'in':return a in b;default:throw Error('Unsupported binary operator')}}
+    case 'UnaryExpression':{const a=await value(n.argument,e);if(n.operator==='!')return !a;if(n.operator==='-')return -numeric(a);if(n.operator==='+')return numeric(a);if(n.operator==='typeof')return typeof a;if(n.operator==='void')return undefined;throw Error('Unsupported unary operator')}
+    case 'BinaryExpression':{
+     const left=await value(n.left,e),right=await value(n.right,e)
+     if(n.operator==='===')return left===right
+     if(n.operator==='!==')return left!==right
+     if(n.operator==='in')return coerceArray(left) in right
+     if((n.operator==='=='||n.operator==='!=')&&typeof left==='object'&&typeof right==='object')return n.operator==='=='?left===right:left!==right
+     const a=coerceArray(left),b=coerceArray(right)
+     switch(n.operator){case '+':return plus(a,b);case '-':return a-b;case '*':return a*b;case '/':return a/b;case '%':return a%b;case '**':return a**b;case '==':return a==b;case '!=':return a!=b;case '<':return a<b;case '>':return a>b;case '<=':return a<=b;case '>=':return a>=b;default:throw Error('Unsupported binary operator')}
+    }
     case 'AssignmentExpression':return write(e,n.left.name,await value(n.right,e))
-    case 'UpdateExpression':{const old=read(e,n.argument.name),next=n.operator==='++'?old+1:old-1;write(e,n.argument.name,next);return n.prefix?next:old}
-    case 'TemplateLiteral':{let out=n.quasis[0].value.cooked;for(let i=0;i<n.expressions.length;i++)out+=String(await value(n.expressions[i],e))+n.quasis[i+1].value.cooked;return out}
-    case 'NewExpression':return Error(await value(n.arguments[0],e))
+    case 'UpdateExpression':{const old=numeric(read(e,n.argument.name)),next=n.operator==='++'?old+1:old-1;write(e,n.argument.name,next);return n.prefix?next:old}
+    case 'TemplateLiteral':{let out=budget.scalar(n.quasis[0].value.cooked);for(let i=0;i<n.expressions.length;i++)out=concat(concat(out,asString(await value(n.expressions[i],e))),n.quasis[i+1].value.cooked);return out}
+    case 'NewExpression':return globals.Error(await value(n.arguments[0],e))
     case 'CallExpression':{
+     const grouped=n.callee.type==='ChainExpression'
+     const callee=grouped?n.callee.expression:n.callee
+     let receiver,fn
+     if(callee.type==='MemberExpression'){
+      receiver=await value(callee.object,e)
+      if(receiver===shortCircuit||callee.optional&&receiver==null)fn=shortCircuit
+      else fn=get(receiver,await keyOf(callee,e))
+     }else fn=await value(callee,e)
+     if(fn===shortCircuit&&grouped)fn=undefined
+     if(fn===shortCircuit||n.optional&&fn==null)return shortCircuit
+     budget.array(n.arguments.length)
      const args=[];for(const arg of n.arguments)args.push(await value(arg,e))
-     if(n.callee.type==='MemberExpression'){
-      const receiver=await value(n.callee.object,e),key=await keyOf(n.callee,e);if(n.callee.optional&&receiver==null)return undefined
-      if(Array.isArray(receiver)&&['map','filter','find','some','every','forEach','reduce'].includes(key)){
-       const output=[];let accumulator=args[1],start=0;if(key==='reduce'&&args.length<2){if(!receiver.length)throw Error('Reduce of empty array');accumulator=receiver[0];start=1}
-       for(let i=start;i<receiver.length;i++){const r=await invoke(args[0],key==='reduce'?[accumulator,receiver[i],i]:[receiver[i],i]);if(key==='map')output.push(r);if(key==='filter'&&r)output.push(receiver[i]);if(key==='find'&&r)return receiver[i];if(key==='some'&&r)return true;if(key==='every'&&!r)return false;if(key==='reduce')accumulator=r}
-       return key==='reduce'?accumulator:key==='some'?false:key==='every'?true:['find','forEach'].includes(key)?undefined:output
-      }
-      const method=get(receiver,key);if(typeof method!=='function')return invoke(method,args)
-      return method.apply(receiver,args)
-     }
-     return invoke(await value(n.callee,e),args)
+     return invoke(fn,args,receiver)
     }
     default:throw Error('Unsupported readOnly expression: '+n.type)
    }
   }
   async function statement(n,e){
-   if(++steps>maxSteps)throw Error('readOnly script exceeded 100000 interpreter steps')
+   step()
    switch(n.type){
     case 'EmptyStatement':return
     case 'BlockStatement':return block(n.body,env(e))
@@ -1607,7 +1863,9 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
    }
   }
   async function block(nodes,e){for(const n of nodes){const r=await statement(n,e);if(r)return r}}
-  return (await block(program.body,env(root)))?.value
+  const result=(await block(program.body,env(root)))?.value
+  budget.string(measure(result))
+  return result
  }
  scope.DshFigmaReadonly={execute}
 })(globalThis)
@@ -1713,8 +1971,8 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
       const set = (node, props) => {
         if(runtime.creationReceipt&&!runtime.creationReceipt.ids.has(node.id))runtime.creationReceipt.unavailable='Script edits existing objects; cleanup ownership/dependencies cannot be established'
         if (!props || typeof props !== 'object' || Array.isArray(props)) throw new Error('set expects a property object')
-        if (Object.hasOwn(props,'layoutMode')) node.layoutMode = props.layoutMode
-        if ('width' in props || 'height' in props) node.resize(props.width ?? node.width, props.height ?? node.height)
+        if (Object.hasOwn(props,'layoutMode')) wrap(node).layoutMode = props.layoutMode
+        if ('width' in props || 'height' in props) wrap(node).resize(props.width ?? node.width, props.height ?? node.height)
         for (const [key, value] of Object.entries(props)) if (!['layoutMode','width','height','__proto__','constructor','prototype'].includes(key)) wrap(node)[key] = value
         return wrap(node)
       }
@@ -1781,7 +2039,17 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
               const right=target.children.reduce((edge,node)=>Math.max(edge,(node.absoluteBoundingBox?.x??node.x??0)+(node.absoluteBoundingBox?.width??node.width??0)),0)
               return {x:right+80,y:80,width:size.width,height:size.height}
             }
-            if (target === figma && key === 'icon') return (name,options)=>{const node=scope.DshFigmaIcons.create(figma,name,options);if(runtime.creationReceipt)scope.DshFigmaRecovery.created(runtime,node);return wrap(node)}
+            if (target === figma && key === 'icon') return (name,options)=>{
+              const node=scope.DshFigmaIcons.create({
+                createNodeFromSvg(svg){
+                  const created=figma.createNodeFromSvg(svg)
+                  runtime.recordWrite({created:[created.id],api:'icon'})
+                  if(runtime.creationReceipt)scope.DshFigmaRecovery.created(runtime,created)
+                  return created
+                }
+              },name,options)
+              return wrap(node)
+            }
             if (target === figma && key === 'io') return io
             if (target === figma && key === 'setCurrentPageAsync') return async page => {
               if(runtime.taskPageId&&unwrap(page).id!==runtime.taskPageId)throw new Error('Explicit step tasks cannot switch away from their original page')
@@ -1791,7 +2059,10 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
             if (target === figma && key === 'createAutoLayout') return (direction = 'HORIZONTAL', props = {}) => {
               if (typeof direction === 'object') { props = direction; direction = 'HORIZONTAL' }
               if (!['HORIZONTAL','VERTICAL'].includes(direction)) throw new Error('Invalid auto-layout direction')
-              const frame = figma.createFrame(); if(runtime.creationReceipt)scope.DshFigmaRecovery.created(runtime,frame); frame.layoutMode = direction
+              const frame = figma.createFrame()
+              runtime.recordWrite({created:[frame.id],api:'createAutoLayout'})
+              if(runtime.creationReceipt)scope.DshFigmaRecovery.created(runtime,frame)
+              frame.layoutMode = direction
               frame.primaryAxisSizingMode = 'AUTO'; frame.counterAxisSizingMode = 'AUTO'
               frame.layoutSizingHorizontal = 'HUG'; frame.layoutSizingVertical = 'HUG'
               return set(frame, props)
@@ -1799,7 +2070,7 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
             const v = target[key]
             return typeof v === 'function' ? (...args) => {
               if(runtime.creationReceipt){const receipt=runtime.creationReceipt;if((String(key).startsWith('create')&&!['createFrame','createRectangle','createEllipse','createLine','createPolygon','createStar','createText','createVector','createSection','createComponent','createNodeFromSvg','createInstance'].includes(key))||isNode(target)&&!receipt.ids.has(target.id)&&/^(set|remove|resize|swap|apply|insert)/.test(String(key))||isNode(target)&&key==='appendChild'&&!receipt.ids.has(unwrap(args[0])?.id))receipt.unavailable='Script changes existing/dependent resources outside cleanup coverage'}
-              const out=v.apply(target,args.map(unwrap));if(runtime.creationReceipt&&(String(key).startsWith('create')||key==='clone')){if(out?.then)out.then(node=>scope.DshFigmaRecovery.created(runtime,node),()=>{});else scope.DshFigmaRecovery.created(runtime,out)}if(runtime.writeJournal){if(String(key).startsWith('create')&&isNode(out))runtime.recordWrite({created:[out.id],api:String(key)});else if(isNode(target)&&/^(set|append|insert|resize|remove|swap|apply)/.test(String(key)))runtime.recordWrite({updated:{nodeId:target.id,api:String(key)}})}
+              const out=v.apply(target,args.map(unwrap));if(runtime.creationReceipt&&(String(key).startsWith('create')||key==='clone')){if(out?.then)out.then(node=>scope.DshFigmaRecovery.created(runtime,node),()=>{});else scope.DshFigmaRecovery.created(runtime,out)}if(runtime.writeJournal){if((String(key).startsWith('create')||key==='clone')&&isNode(out))runtime.recordWrite({created:[out.id],api:String(key)});else if(isNode(target)&&/^(set|append|insert|resize|remove|swap|apply)/.test(String(key)))runtime.recordWrite({updated:{nodeId:target.id,api:String(key)}})}
               if(out&&typeof out.then==='function')return out.then(async resolved=>{if(key==='getMainComponentAsync')components.set(target,resolved);return wrap(resolved)})
               if(key==='createInstance'&&target.type==='COMPONENT')components.set(out,target)
               if(key==='swapComponent')components.set(target,unwrap(args[0]))
@@ -1808,7 +2079,7 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
             } : wrap(v)
           },
           has(_target, key) {
-            if (key === 'set' || ['matches','tree','placeholder'].includes(key)&&isNode(value) || key==='findPlacement'&&value.type==='PAGE' || key === 'query' && value.findAll || key === 'screenshot' && value.exportAsync || ['createAutoLayout','io'].includes(key)&&value===figma) return true
+            if (key === 'set' || ['matches','tree','placeholder'].includes(key)&&isNode(value) || key==='findPlacement'&&value.type==='PAGE' || key === 'query' && value.findAll || key === 'screenshot' && value.exportAsync || ['createAutoLayout','io','icon'].includes(key)&&value===figma) return true
             return key in value
           },
           set(_target, key, next) {
@@ -1911,7 +2182,7 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
         // Never trust an exception property supplied by user code. Only pre-execution failures are retry-safe.
         const nativeMessage=String(cause&&cause.message||cause)
         const error=new Error(/createCodeLayer.*(?:not a function|undefined)/.test(nativeMessage)&&typeof this.figma.createCodeLayer!=='function'?'FIGMA_CODE_LAYER_UNAVAILABLE: This editor does not expose local Code Layer creation. '+nativeMessage:nativeMessage)
-        error.safeToRetryWithoutCanvasRead=method==='use_figma'?args.readOnly===true||!this.scriptEntered:method==='rollback'?!this.mutationEntered:['batch_edit','generate_diagram','generate_deck','apply_shader','import_dom_snapshot','create_variables','add_variable_modes','set_design_reference','clear_design_reference'].includes(method)&&!this.mutationEntered
+        error.safeToRetryWithoutCanvasRead=method==='use_figma'?args.readOnly===true||!this.scriptEntered:!this.mutationEntered
         if(method==='use_figma'&&args.readOnly)error.executionState='read-only'
         if(this.creationReceipt){try{error.cleanup=await scope.DshFigmaRecovery.failed(this)}catch{this.creationReceipt.dispose?.();error.cleanup={available:false,reason:'Cleanup evidence unavailable'}}}
         if(this.writeJournal)error.journal={...this.writeJournal,failedAt:{stack:String(cause.stack??'').split('\n').slice(0,3).join('\n')}}
@@ -2021,7 +2292,9 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
         case 'get_local_component_links': { const n=await this.node(args.nodeId); value = JSON.parse(n.getPluginData('dsh-code-links') || '[]'); break }
         case 'set_local_component_links': {
           if (!Array.isArray(args.links) || args.links.length > 100) throw new Error('Expected at most 100 component links')
-          const n=await this.node(args.nodeId); n.setPluginData('dsh-code-links',JSON.stringify(args.links)); value={id:n.id,links:args.links,scope:'DSH plugin data; not published Figma Code Connect'}; f.commitUndo(); break
+          const n=await this.node(args.nodeId), links=JSON.stringify(args.links)
+          this.mutationEntered=true
+          n.setPluginData('dsh-code-links',links); value={id:n.id,links:args.links,scope:'DSH plugin data; not published Figma Code Connect'}; f.commitUndo(); break
         }
         case 'get_capabilities': value=await scope.DshFigmaCapabilities.probe(f,args.nodeId?await this.node(args.nodeId):undefined); break
         case 'get_motion_context': { const n=await this.node(args.nodeId); value=scope.DshFigmaCapabilities.motionContext(n,args); break }
@@ -2030,8 +2303,9 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
           if (!Array.isArray(ids) || !ids.length || ids.length > 20) throw new Error('Select or specify 1–20 nodes')
           const format = String(args.format || 'PNG').toUpperCase()
           if (!['PNG','JPG','SVG','PDF'].includes(format)) throw new Error('Supported formats: PNG, JPG, SVG, PDF')
-          assets=[]; let total=0; const hashes=new Set()
-          const add = (name,mime,bytes) => { total+=bytes.length; if(total>12*1024*1024) throw new Error('Asset batch exceeds 12 MiB; export fewer or smaller nodes'); assets.push({name,mimeType:mime,data:f.base64Encode(bytes)}) }
+          const maxNodes=integer(args.maxNodes,5000,1,10000,'maxNodes')
+          assets=[]; let total=0,visited=0; const hashes=new Set()
+          const add = (name,mime,bytes) => { if(assets.length>=40)throw new Error('Export exceeds 40 files; select a smaller subtree'); total+=bytes.length; if(total>12*1024*1024) throw new Error('Asset batch exceeds 12 MiB; export fewer or smaller nodes'); assets.push({name,mimeType:mime,data:f.base64Encode(bytes)}) }
           for (const id of ids) {
             const node = await this.node(id), options={format}
             if (['PNG','JPG'].includes(format)) { const scale=args.scale??1; if(!Number.isFinite(scale)||scale<0.01||scale>4) throw new Error('Scale must be 0.01–4'); options.constraint={type:'SCALE',value:scale} }
@@ -2039,10 +2313,18 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
             if(this.metrics)this.metrics.exportMs+=now()-exportStarted
             add(node.name+'.'+format.toLowerCase(),{PNG:'image/png',JPG:'image/jpeg',SVG:'image/svg+xml',PDF:'application/pdf'}[format],exported)
             if(args.includeOriginalImages) {
-              const nodes=[node,...(node.findAll?node.findAll(n=>Array.isArray(n.fills)&&n.fills.some(p=>p.type==='IMAGE')):[])]
-              for(const child of nodes) for(const paint of Array.isArray(child.fills)?child.fills:[]) if(paint.type==='IMAGE'&&paint.imageHash&&!hashes.has(paint.imageHash)) {
-                hashes.add(paint.imageHash); if(hashes.size>20) throw new Error('More than 20 source images; select a smaller subtree')
-                const image=f.getImageByHash(paint.imageHash); if(image) add(paint.imageHash+'.bin','application/octet-stream',await image.getBytesAsync())
+              const pending=[node]
+              while(pending.length){
+                const child=pending.pop()
+                if(++visited>maxNodes)throw new Error('Asset traversal exceeds maxNodes; select a smaller subtree')
+                for(const paint of Array.isArray(child.fills)?child.fills:[])if(paint.type==='IMAGE'&&paint.imageHash&&!hashes.has(paint.imageHash)){
+                  hashes.add(paint.imageHash); if(hashes.size>20) throw new Error('More than 20 source images; select a smaller subtree')
+                  const image=f.getImageByHash(paint.imageHash); if(image) add(paint.imageHash+'.bin','application/octet-stream',await image.getBytesAsync())
+                }
+                const children=child.children
+                if(!Array.isArray(children))continue
+                if(visited+pending.length+children.length>maxNodes)throw new Error('Asset traversal exceeds maxNodes; select a smaller subtree')
+                for(let i=children.length-1;i>=0;i--)pending.push(children[i])
               }
             }
           }
@@ -2055,8 +2337,8 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
           const ids=[]; let x=f.viewport.center.x, y=f.viewport.center.y
           for(const asset of args.assets) {
             let node
-            if(asset.mimeType==='image/svg+xml') node=f.createNodeFromSvg(asset.svg)
-            else { const image=f.createImage(f.base64Decode(asset.data)); const size=await image.getSizeAsync(); node=f.createRectangle(); node.resize(size.width,size.height); node.fills=[{type:'IMAGE',imageHash:image.hash,scaleMode:'FILL'}] }
+            if(asset.mimeType==='image/svg+xml') { this.mutationEntered=true; node=f.createNodeFromSvg(asset.svg) }
+            else { const image=f.createImage(f.base64Decode(asset.data)); const size=await image.getSizeAsync(); this.mutationEntered=true; node=f.createRectangle(); node.resize(size.width,size.height); node.fills=[{type:'IMAGE',imageHash:image.hash,scaleMode:'FILL'}] }
             node.name=asset.name; parent.appendChild(node)
             if(!parent.layoutMode||parent.layoutMode==='NONE') { node.x=x; node.y=y; x+=node.width+32 }
             ids.push(node.id)
@@ -2070,6 +2352,7 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
             if(++count>500) throw new Error('Scene exceeds 500 nodes')
             const constructors={FRAME:'createFrame',TEXT:'createText',RECTANGLE:'createRectangle',ELLIPSE:'createEllipse',COMPONENT:'createComponent',SECTION:'createSection',STICKY:'createSticky',SHAPE_WITH_TEXT:'createShapeWithText'}
             const method=constructors[spec.type]; if(!method||typeof f[method]!=='function') throw new Error('Unsupported scene node type: '+spec.type)
+            this.mutationEntered=true
             const n=f[method]();ids.push(n.id);this.recordWrite({created:[n.id],api:method});parent.appendChild(n)
             const props=spec.props||{}
             if(n.type==='TEXT') { const font=props.fontName||{family:'Inter',style:'Regular'}; await f.loadFontAsync(font); n.fontName=font }
@@ -2091,13 +2374,14 @@ const node=figma.createNodeFromSvg(`<svg xmlns="http://www.w3.org/2000/svg" widt
   scope.DshFigmaRuntime = Runtime
 })(globalThis)
 
-/* Generated entry is built by scripts/check.mjs from runtime.js and this file. */
-figma.showUI(__html__, { width: 300, height: 210, themeColors: true })
+/* Entry appended by scripts/build-companion.mjs. */
+const {width = 300, height = 210, minHeight = 158, maxHeight = 520} = globalThis.DSH_FIGMA_BOOTSTRAP?.ui ?? {}
+figma.showUI(__html__, {width, height, themeColors: true})
 const runtime = new globalThis.DshFigmaRuntime(figma, {onProgress: nodes => figma.ui.postMessage({type:'progress',nodes})})
 let busy = false
 figma.ui.onmessage = async message => {
   if (message.type === 'resize') {
-    if (Number.isFinite(message.height)) figma.ui.resize(300, Math.max(158, Math.min(520, Math.round(message.height))))
+    if (Number.isFinite(message.height)) figma.ui.resize(width, Math.max(minHeight, Math.min(maxHeight, Math.round(message.height))))
     return
   }
   if (message.type === 'describe') {

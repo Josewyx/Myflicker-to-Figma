@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtemp,mkdir,readFile,writeFile,rm,symlink,stat} from 'node:fs/promises'
+import {mkdtemp,mkdir,readFile,writeFile,rm,symlink,stat,utimes} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createHash} from 'node:crypto'
@@ -52,12 +52,36 @@ test('native startup preserves source installs; partial cached runtimes and link
 test('native dependency bundle retains dist files when the host strips normal build folders',async t=>{
  const {packDependencies}=await import('../../mf/dependency-bundle.mjs')
  const {root,home}=await fixture(t),payload=join(root,'runtime-payload')
+ const omitted=['index.d.ts','index.d.mts','index.d.cts','index.js.map']
+ const retained=['helper.mjs','helper.cjs','LICENSE','NOTICE']
+ for(const file of [...omitted,...retained])await writeFile(join(root,'vendor','acorn',file),file)
  await packDependencies(join(root,'vendor'),payload,createHash('sha256').update('{}').digest('hex'))
- await writeFile(join(root,'package.json'),JSON.stringify({name:'myflicker-to-figma',version:'1.0.0',files:['mf','runtime-payload']}))
+ await mkdir(join(root,'lib'))
+ await writeFile(join(root,'lib','dom-capture.mjs'),'')
+ await writeFile(join(root,'lib','kept.mjs'),'')
+ await writeFile(join(root,'package.json'),JSON.stringify({name:'myflicker-to-figma',version:'1.0.0',files:['mf','lib','runtime-payload']}))
  await rm(join(root,'vendor'),{recursive:true})
  const runtime=await ensureNativeRuntime(root,{home})
  assert.equal(await readFile(join(runtime,'node_modules','@modelcontextprotocol/sdk/dist/esm/server/index.js'),'utf8'),'')
+ for(const file of omitted)await assert.rejects(stat(join(runtime,'node_modules','acorn',file)),{code:'ENOENT'})
+ for(const file of retained)assert.equal(await readFile(join(runtime,'node_modules','acorn',file),'utf8'),file)
+ await assert.rejects(stat(join(runtime,'runtime-payload')),{code:'ENOENT'})
+ await assert.rejects(stat(join(runtime,'lib','dom-capture.mjs')),{code:'ENOENT'})
+ assert.ok((await stat(join(runtime,'lib','kept.mjs'))).isFile())
  assert.equal(await ensureNativeRuntime(root,{home}),runtime)
+})
+test('native runtime prunes stale unused versions and retains the current, two recent, and active versions',async t=>{
+ const {root,home}=await fixture(t),base=join(home,'figma','runtimes')
+ const retained=['0.9.0','0.8.0','0.6.0'],stale='0.7.0'
+ for(const [index,version] of ['0.9.0','0.8.0',stale,'0.6.0'].entries()){
+  const path=join(base,version)
+  await mkdir(path,{recursive:true})
+  if(version==='0.6.0')await writeFile(join(path,'.active-'+process.pid),'')
+  const time=new Date(Date.now()-(index+2)*86400000);await utimes(path,time,time)
+ }
+ const current=await ensureNativeRuntime(root,{home})
+ await assert.rejects(stat(join(base,stale)),{code:'ENOENT'})
+ for(const path of [current,...retained.map(version=>join(base,version))])assert.ok((await stat(path)).isDirectory())
 })
 
 test('dependency bundle verifies chunks and rejects traversal before writing files',async t=>{

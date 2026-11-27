@@ -6,14 +6,56 @@ let endpoint=base,token='',connectionId=null,metadata=null,active=false,inFlight
 function newClientId(){const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`}
 const clientId=newClientId(),pending=new Map()
 const show=(text,state='connecting')=>{status.textContent=text.split(' / ')[0];document.body.dataset.notice=/操作失败|请等待|正在构建/.test(text)?'true':'false';document.body.dataset.state=state;document.querySelector('#hint').textContent=state==='paused'?'展开连接设置后可恢复连接':'关闭会断开连接，收起不会。';document.querySelector('#state-label').textContent=({connected:'已连接',connecting:'连接中',paused:'已暂停',blocked:'需要检查',unpaired:'等待配对'})[state]}
-async function request(path,data,timeout=25000){const response=await fetch(endpoint+path,{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(data),signal:AbortSignal.timeout(timeout)});const value=await response.json();if(!response.ok){const error=new Error(value.error||'Bridge unavailable');error.status=response.status;throw error}return value}
+const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')
+const utf8=s=>Uint8Array.from(Array.from(unescape(encodeURIComponent(s)),c=>c.charCodeAt(0)))
+const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]
+function sha256(msg){
+ const len=msg.length,pad=((len+9+63)>>6)<<6,buf=new Uint8Array(pad),view=new DataView(buf.buffer)
+ buf.set(msg);buf[len]=0x80;view.setUint32(pad-8,Math.floor((len*8)/0x100000000));view.setUint32(pad-4,(len*8)>>>0)
+ const H=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]),w=new Uint32Array(64)
+ const r=(x,n)=>(x>>>n)|(x<<(32-n))
+ for(let o=0;o<pad;o+=64){
+  for(let i=0;i<16;i++)w[i]=view.getUint32(o+i*4)
+  for(let i=16;i<64;i++)w[i]=(w[i-16]+(r(w[i-15],7)^r(w[i-15],18)^(w[i-15]>>>3))+w[i-7]+(r(w[i-2],17)^r(w[i-2],19)^(w[i-2]>>>10)))>>>0
+  let [a,b,c,d,e,f,g,h]=H
+  for(let i=0;i<64;i++){const t1=(h+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+K[i]+w[i])>>>0,t2=((r(a,2)^r(a,13)^r(a,22))+((a&b)^(a&c)^(b&c)))>>>0;h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0}
+  H[0]+=a;H[1]+=b;H[2]+=c;H[3]+=d;H[4]+=e;H[5]+=f;H[6]+=g;H[7]+=h
+ }
+ const out=new Uint8Array(32),ov=new DataView(out.buffer);for(let i=0;i<8;i++)ov.setUint32(i*4,H[i]);return out
+}
+function hmacSha256Hex(secret,message){
+ let key=utf8(secret);if(key.length>64)key=sha256(key)
+ const msg=utf8(message),ipad=new Uint8Array(64+msg.length),opad=new Uint8Array(96)
+ for(let i=0;i<64;i++){const b=i<key.length?key[i]:0;ipad[i]=b^0x36;opad[i]=b^0x5c}
+ ipad.set(msg,64);opad.set(sha256(ipad),64);return hex(sha256(opad))
+}
+async function verifyPeer(url,secret,signal){
+ const nonce=hex(crypto.getRandomValues(new Uint8Array(32)))
+ const response=await fetch(url+'/hello',{method:'POST',redirect:'error',headers:{'content-type':'application/json'},body:JSON.stringify({nonce}),signal})
+ const peer=response.ok?await response.json():null
+ if(peer?.product!=='myflicker-to-figma'||peer.protocol!==1||typeof peer.ready!=='boolean'||typeof peer.proof!=='string')throw new Error('Unverified local bridge')
+ // Figma plugin UIs run in opaque origins where crypto.subtle is unavailable.
+ const expected=hmacSha256Hex(secret,'mf-peer:'+nonce)
+ let diff=/^[a-f0-9]{64}$/.test(peer.proof)&&peer.proof.length===expected.length?0:1
+ if(!diff)for(let i=0;i<expected.length;i++)diff|=peer.proof.charCodeAt(i)^expected.charCodeAt(i)
+ if(diff!==0)throw Object.assign(new Error('Local bridge pairing could not be verified'),{status:401})
+ if(!peer.ready)throw new Error('Local bridge is starting')
+}
+async function request(path,data,timeout=25000){
+ const url=endpoint,secret=token,signal=AbortSignal.timeout(timeout)
+ await verifyPeer(url,secret,AbortSignal.any([signal,AbortSignal.timeout(3000)]))
+ const response=await fetch(url+path,{method:'POST',redirect:'error',headers:{authorization:'Bearer '+secret,'content-type':'application/json'},body:JSON.stringify(data),signal})
+ const value=await response.json()
+ if(!response.ok){const error=new Error(value.error||'Bridge unavailable');error.status=response.status;throw error}
+ return value
+}
 function schedule(){clearTimeout(retryTimer);if(desired&&!blocked&&token){const delay=Math.min(10000,1000*2**Math.min(retries++,4));retryTimer=setTimeout(()=>void connect(),delay)}}
 function fail(error){active=false;button.disabled=false;if(inFlight){blocked=true;desired=false;show('连接在执行中中断，操作不会重放。请重新打开插件，并先让 MyFlicker 检查画布。 / Interrupted during an operation; reopen and inspect before editing.','blocked');button.textContent='请重新打开插件 / Reopen plugin';button.disabled=true;return}if(error.status===401){desired=false;show('配对已失效。回到 MyFlicker 说“连接本地 Figma”，在向导点“重新准备导入文件”，然后关闭此插件，从下载目录重新导入并运行。 / Pairing expired; use figma_setup.','unpaired');button.textContent='重试 / Retry';return}show('正在等待 Myflicker-to-Figma 本地服务，将自动重连。可回到 MyFlicker 说“连接 Figma”。 / Waiting for local MyFlicker; reconnecting automatically.');button.textContent='立即重试 / Retry now';schedule()}
 async function connect(){if(connecting||active||blocked||!desired||!metadata||!token)return;clearTimeout(retryTimer);connecting=true;button.disabled=true;const attempt=++generation
  try{
   if(connectionId){try{await request('/heartbeat',{connectionId},5000)}catch(error){if(error.status!==404&&error.status!==410)throw error;connectionId=null}}
   if(!connectionId){let fileKey=metadata.fileKey||null;const value=document.querySelector('#file').value.trim();if(!fileKey&&value){const url=new URL(value);if(!['figma.com','www.figma.com'].includes(url.hostname)||!['design','file','board','slides'].includes(url.pathname.split('/')[1]))throw new Error('Invalid Figma file URL');fileKey=url.pathname.split('/')[2];if(!/^[A-Za-z0-9]{5,128}$/.test(fileKey))throw new Error('Invalid Figma file URL')}
-   const result=await request('/connect',{name:metadata.name,editorType:metadata.editorType,fileKey,clientId,featureVersion:metadata.featureVersion,capabilities:metadata.capabilities,companionVersion:metadata.companionVersion},5000);connectionId=result.connectionId}
+   const result=await request('/connect',{name:metadata.name,editorType:metadata.editorType,fileKey,fileKeyVerified:!!metadata.fileKey,clientId,featureVersion:metadata.featureVersion,capabilities:metadata.capabilities,companionVersion:metadata.companionVersion},5000);connectionId=result.connectionId}
   if(attempt!==generation||!desired)return
   active=true;retries=0;button.textContent='暂停连接 / Pause';show('可以回到 MyFlicker 开始操作。请保持此窗口打开。 / Ready. Return to MyFlicker; keep this window open.','connected');void poll(attempt)
  }catch(error){if(attempt===generation&&desired)fail(error)}finally{connecting=false;if(!blocked)button.disabled=false}

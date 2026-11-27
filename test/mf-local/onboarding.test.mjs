@@ -7,7 +7,7 @@ import {createServer} from 'node:http'
 import vm from 'node:vm'
 import {MfHub} from '../../mf/hub.mjs'
 import {HubClient,ensureHub,hubRequest} from '../../mf/client.mjs'
-import {bridgeToken} from '../../lib/storage.mjs'
+import {agentToken,bridgeToken,peerProof} from '../../lib/storage.mjs'
 import {installMf} from '../../mf/installer.mjs'
 import {configuration} from '../../mf/config.mjs'
 import {connect,request} from '../fixtures.mjs'
@@ -21,7 +21,7 @@ async function fixture(t){
 test('wizard checks connection without credentials and reveal is local, nonce-protected and path-fixed',async t=>{
  const {hub,reveals}=await fixture(t),base=`http://127.0.0.1:${hub.port}`
  const page=await fetch(base+'/setup');assert.equal(page.status,200);assert.match(page.headers.get('content-security-policy'),/frame-ancestors 'none'/)
- let state=await (await fetch(base+'/setup/status')).json();assert.equal(state.connected,false);assert.ok(!JSON.stringify(state).includes(hub.token))
+ let state=await (await fetch(base+'/setup/status')).json();assert.equal(state.connected,false);assert.equal(Object.hasOwn(state,'actionNonce'),false);assert.ok(!JSON.stringify(state).includes(hub.token))
  const post=input=>fetch(base+'/setup/reveal',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)})
  assert.equal((await post({nonce:'wrong'})).status,403)
  assert.equal((await fetch(base+'/setup/status',{headers:{origin:'https://evil.example'}})).status,403)
@@ -34,7 +34,9 @@ test('wizard checks connection without credentials and reveal is local, nonce-pr
  assert.equal((await fetch(base+'/setup/images/unknown.png')).status,404)
  assert.equal((await fetch(base+'/setup/images/%2e%2e%2fcompanion/code.js')).status,404)
  assert.equal((await fetch(base+'/setup/images/01-install.png',{headers:{origin:'https://evil.example'}})).status,403)
- assert.equal((await post({nonce:state.actionNonce,path:'/arbitrary/path'})).status,200)
+ const nonce=/<meta\s+name="mf-nonce"\s+content="([^"]+)"/.exec(await page.text())?.[1]
+ assert.ok(nonce)
+ assert.equal((await post({nonce,path:'/arbitrary/path'})).status,200)
  assert.deepEqual(reveals,[[hub.companion.manifest,{reveal:true}]])
  await connect(hub,'<img src=x onerror=alert(1)>',8)
  state=await (await fetch(base+'/setup/status')).json();assert.equal(state.connected,true);assert.equal(state.documentCount,1)
@@ -54,6 +56,7 @@ test('connect waits for the user and client expiry recovers status without repla
  hub.clients.delete(client.id)
  const recovered=await client.call('figma_status',{compact:true})
  assert.equal(recovered.structuredContent.documentBinding.requiresSelection,true)
+ assert.match((await client.call('figma_connect')).structuredContent.nextAction,/figma_select_document/)
  await assert.rejects(client.call('use_figma',{code:'return figma.createFrame()'}),{code:'DOCUMENT_CONFIRMATION_REQUIRED'})
  assert.equal(hub.documents.get(id).queue.length,0)
  await client.call('figma_select_document',{connectionId:id})
@@ -63,9 +66,9 @@ test('connect waits for the user and client expiry recovers status without repla
  assert.equal(client.id,null);assert.equal(hub.documents.get(id).queue.length,0)
 })
 test('busy work prevents automatic service replacement',async t=>{
- const {hub,config}=await fixture(t),id=await connect(hub,'Busy',8)
+ const {hub,home,config}=await fixture(t),id=await connect(hub,'Busy',8)
  hub.documents.get(id).active={id:'pending-operation',settled:true}
- const res=await request(hub,'/mf/shutdown',{})
+ const res=await request(hub,'/mf/shutdown',{},{headers:{authorization:`Bearer ${await agentToken(home)}`}})
  assert.equal(res.status,409);assert.equal((await res.json()).code,'BRIDGE_BUSY');assert.equal(hub.stopped,false)
  // Model an older authenticated daemon that rejects an upgrade while busy.
  const original=hub.status.bind(hub);hub.status=(...args)=>({...original(...args),version:'0.1.2'})
@@ -73,15 +76,16 @@ test('busy work prevents automatic service replacement',async t=>{
  assert.equal(hub.stopped,false);hub.documents.get(id).active=null
 })
 test('an unrelated default-port service is preserved and an alternate port is remembered',async t=>{
- const home=await mkdtemp(join(tmpdir(),'mf-port-'))
- const foreign=createServer((req,res)=>{res.writeHead(401);res.end('{}')})
+ const home=await mkdtemp(join(tmpdir(),'mf-port-')),requests=[]
+ const foreign=createServer((req,res)=>{requests.push({url:req.url,authorization:req.headers.authorization});res.writeHead(404);res.end('{}')})
  await new Promise(r=>foreign.listen(0,'127.0.0.1',r))
  let selected
  t.after(async()=>{if(selected)await hubRequest(selected.config,selected.token,'shutdown').catch(()=>{});await new Promise(r=>foreign.close(r));await rm(home,{recursive:true,force:true})})
  selected=await ensureHub({home,port:foreign.address().port,timeoutMs:2000,portExplicit:false})
  assert.notEqual(selected.config.port,foreign.address().port)
  assert.equal(configuration({MF_FIGMA_HOME:home}).port,selected.config.port)
- assert.equal((await fetch(`http://127.0.0.1:${foreign.address().port}`)).status,401)
+ assert.deepEqual(requests,[{url:'/mf/hello',authorization:undefined}])
+ assert.equal((await fetch(`http://127.0.0.1:${foreign.address().port}`)).status,404)
  assert.equal((await hubRequest(selected.config,selected.token,'health')).ready,true)
 })
 
@@ -91,14 +95,18 @@ test('compact companion keeps polling and delivers a job while collapsed',async(
  const document={body:{dataset:{}},querySelector(id){if(!elements.has(id))elements.set(id,element());return elements.get(id)}}
  const parent={postMessage:m=>messages.push(m)},window={};let deliver,polls=0
  const ok=value=>({ok:true,status:200,json:async()=>value})
- const ctx=vm.createContext({document,parent,window,top:{},crypto,URL,AbortSignal,setInterval(){},setTimeout(){},clearTimeout(){},fetch:async url=>{
+ const ctx=vm.createContext({document,parent,window,top:{},crypto:{getRandomValues:crypto.getRandomValues.bind(crypto)},URL,AbortSignal,setInterval(){},setTimeout(){},clearTimeout(){},fetch:async (url,options)=>{
+  if(url.endsWith('/hello')){
+   assert.equal(options.headers.authorization,undefined);assert.equal(options.redirect,'error')
+   return ok({product:'myflicker-to-figma',protocol:1,ready:true,proof:peerProof('a'.repeat(64),JSON.parse(options.body).nonce)})
+  }
   if(url.endsWith('/connect'))return ok({connectionId:'test'})
   if(url.endsWith('/poll')){polls++;return new Promise(r=>{deliver=r})}
   throw Error('Unexpected endpoint: '+url)
  }})
  vm.runInContext(script,ctx)
  window.onmessage({source:parent,data:{pluginMessage:{type:'document',name:'Canvas',editorType:'figma',connection:{token:'a'.repeat(64),port:3057,version:'test'}}}})
- for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r))
+ for(let i=0;i<100&&!polls;i++)await new Promise(r=>setTimeout(r,10))
  assert.equal(polls,1)
  elements.get('#compact').onclick();assert.equal(document.body.dataset.compact,'true');assert.equal(vm.runInContext('active',ctx),true)
  deliver(ok({id:'job-1',method:'get_metadata',args:{}}))
@@ -140,4 +148,30 @@ test('installer copies a clean stable runtime, is repeatable and preserves an in
  await assert.rejects(installMf(opts),/安装步骤失败/)
  assert.equal(await readFile(join(first.destination,'public.txt'),'utf8'),'hello')
  await assert.rejects(access(join(home,'installations','1.0.1')))
+})
+
+test('foreign 200 HTML and 500 occupants trigger alternate port without receiving credentials, and reconnect updates connect guidance',async t=>{
+ for(const [status,body,type] of [[200,'<html>dev</html>','text/html'],[500,'error','text/plain']]){
+  const home=await mkdtemp(join(tmpdir(),'mf-foreign-')),requests=[]
+  const foreign=createServer((req,res)=>{requests.push({url:req.url,authorization:req.headers.authorization});res.writeHead(status,{'content-type':type});res.end(body)})
+  await new Promise(r=>foreign.listen(0,'127.0.0.1',r))
+  let selected
+  try{
+   selected=await ensureHub({home,port:foreign.address().port,timeoutMs:2000,portExplicit:false})
+   assert.notEqual(selected.config.port,foreign.address().port)
+   assert.deepEqual(requests,[{url:'/mf/hello',authorization:undefined}])
+  }finally{
+   if(selected)await hubRequest(selected.config,selected.token,'shutdown').catch(()=>{})
+   await new Promise(r=>foreign.close(r));await rm(home,{recursive:true,force:true})
+  }
+ }
+ const {hub,config,workspace}=await fixture(t),client=await new HubClient(config).connect(workspace)
+ t.after(()=>client.close())
+ const id=await connect(hub,'Guide check',8)
+ await client.call('figma_select_document',{connectionId:id})
+ hub.clients.delete(client.id)
+ await assert.rejects(client.call('use_figma',{code:'return 1'}),{status:404})
+ const afterReconnect=await client.call('figma_connect')
+ assert.equal(afterReconnect.structuredContent.documentBinding.requiresSelection,true)
+ assert.match(afterReconnect.structuredContent.nextAction,/figma_select_document/)
 })

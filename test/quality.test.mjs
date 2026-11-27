@@ -27,6 +27,64 @@ test('readOnly interpreter reads async nodes, maps, loops and templates without 
  const out=await f.runtime.run('use_figma',{code,readOnly:true,readOnlyProgram:readOnlyProgram(code)})
  assert.equal(out.value.id,node.id);assert.equal(out.value.count,1);assert.equal(out.value.label,'items 1');assert.equal(f.undo,0)
 })
+test('readOnly optional chains skip receivers, keys, and arguments in evaluation order',async()=>{
+ const f=await fixtureRuntime()
+ const run=code=>f.runtime.run('use_figma',{code,readOnly:true,readOnlyProgram:readOnlyProgram(code)})
+ const {value}=await run(`
+   const a=null, b={call:null}, obj={nested:{value:9}}, fn=x=>x
+   let order=''
+   const receiver=()=>{order=order+'r';return {fn}}
+   const key=()=>{order=order+'k';return 'fn'}
+   const arg=()=>{order=order+'a';return 4}
+   const results=[a?.foo(a.bar),a?.[a.bar].foo, a?.foo.bar, b.call?.(a.bar), (a?.foo)?.(a.bar),
+     obj?.nested.value, receiver()?.[key()]?.(arg()), fn?.(5), [3,4]?.map?.(x=>x+1)]
+   return {results,order}
+ `)
+ assert.deepEqual(plain(value),{results:[null,null,null,null,null,9,4,5,[4,5]],order:'rka'})
+ for(const code of ['const a=null; return (a?.foo).bar','const a={}; return a?.foo.bar','const a=null; return (a?.foo)()']){
+  await assert.rejects(run(code),/Cannot read|not callable/)
+ }
+})
+test('readOnly array callbacks support sort, flatMap, and findIndex with async native reads',async()=>{
+ const f=await fixtureRuntime(),first=f.figma.createFrame(),second=f.figma.createText()
+ first.name='B';second.name='A'
+ const code=`
+   const ids=['${first.id}','${second.id}']
+   const rows=ids.map(async id=>{const node=figma.getNodeByIdAsync(id);return {id,name:node.name}})
+   rows.sort((a,b)=>a.name.localeCompare(b.name))
+   return {flat:rows.flatMap(x=>[x.name,x.id]),first:rows.findIndex(x=>x.name==='A'),missing:rows.findIndex(x=>x.name==='Z')}
+ `
+ const {value}=await f.runtime.run('use_figma',{code,readOnly:true,readOnlyProgram:readOnlyProgram(code)})
+ assert.deepEqual(plain(value),{flat:['A',second.id,'B',first.id],first:0,missing:-1})
+})
+test('readOnly rejects oversized and cumulatively growing allocations',async()=>{
+ const f=await fixtureRuntime()
+ for(const code of [
+  'let s="a"; for(let i=0;i<30;i++)s=s+s; return s',
+  'return "x".repeat(1000000000)',
+  'return "x".padEnd(1000000000)',
+  'return "x".repeat(12000).split("")',
+  'let a=[0]; for(let i=0;i<25;i++)a=a.concat(a); return a',
+  'let a=[0]; for(let i=0;i<30;i++)a=[a,a]; return JSON.stringify(a)',
+  'let a=[0]; for(let i=0;i<30;i++)a=[a,a]; return String(a)',
+  'const s="x".repeat(250000); for(let i=0;i<100;i++)s.slice(1); return 1',
+ ]){
+  await assert.rejects(f.runtime.run('use_figma',{code,readOnly:true,readOnlyProgram:readOnlyProgram(code)}),error=>/allocation limit/.test(error.message)&&error.executionState==='read-only',code)
+ }
+})
+test('companion UI uses bootstrap dimensions and preserves the upstream defaults',async()=>{
+ const entry=await readFile(new URL('../companion/main.js',import.meta.url),'utf8')
+ for(const [bootstrap,expected] of [
+  [undefined,{width:300,height:210,minHeight:158,maxHeight:520}],
+  [{ui:{width:320,height:128,minHeight:64,maxHeight:480}},{width:320,height:128,minHeight:64,maxHeight:480}],
+ ]){
+  const sizes=[],figma={showUI:(_html,{width,height})=>sizes.push([width,height]),ui:{resize:(width,height)=>sizes.push([width,height])}}
+  vm.runInNewContext(entry,{figma,__html__:'',DshFigmaRuntime:class{},DSH_FIGMA_BOOTSTRAP:bootstrap})
+  await figma.ui.onmessage({type:'resize',height:0})
+  await figma.ui.onmessage({type:'resize',height:1000})
+  assert.deepEqual(sizes,[[expected.width,expected.height],[expected.width,expected.minHeight],[expected.width,expected.maxHeight]])
+ }
+})
 test('readOnly native write attempts, globals and constructor escapes cannot mutate',async()=>{
  const f=await fixtureRuntime();const count=f.nodes.size
  for(const code of ['figma.createFrame()','globalThis.figma.createFrame()','return [].filter.constructor("return figma")()','return Math.max["con"+"structor"]("return figma")()','return Object.values(figma).find(x=>typeof x==="function")()']){

@@ -99,8 +99,8 @@
       const set = (node, props) => {
         if(runtime.creationReceipt&&!runtime.creationReceipt.ids.has(node.id))runtime.creationReceipt.unavailable='Script edits existing objects; cleanup ownership/dependencies cannot be established'
         if (!props || typeof props !== 'object' || Array.isArray(props)) throw new Error('set expects a property object')
-        if (Object.hasOwn(props,'layoutMode')) node.layoutMode = props.layoutMode
-        if ('width' in props || 'height' in props) node.resize(props.width ?? node.width, props.height ?? node.height)
+        if (Object.hasOwn(props,'layoutMode')) wrap(node).layoutMode = props.layoutMode
+        if ('width' in props || 'height' in props) wrap(node).resize(props.width ?? node.width, props.height ?? node.height)
         for (const [key, value] of Object.entries(props)) if (!['layoutMode','width','height','__proto__','constructor','prototype'].includes(key)) wrap(node)[key] = value
         return wrap(node)
       }
@@ -167,7 +167,17 @@
               const right=target.children.reduce((edge,node)=>Math.max(edge,(node.absoluteBoundingBox?.x??node.x??0)+(node.absoluteBoundingBox?.width??node.width??0)),0)
               return {x:right+80,y:80,width:size.width,height:size.height}
             }
-            if (target === figma && key === 'icon') return (name,options)=>{const node=scope.DshFigmaIcons.create(figma,name,options);if(runtime.creationReceipt)scope.DshFigmaRecovery.created(runtime,node);return wrap(node)}
+            if (target === figma && key === 'icon') return (name,options)=>{
+              const node=scope.DshFigmaIcons.create({
+                createNodeFromSvg(svg){
+                  const created=figma.createNodeFromSvg(svg)
+                  runtime.recordWrite({created:[created.id],api:'icon'})
+                  if(runtime.creationReceipt)scope.DshFigmaRecovery.created(runtime,created)
+                  return created
+                }
+              },name,options)
+              return wrap(node)
+            }
             if (target === figma && key === 'io') return io
             if (target === figma && key === 'setCurrentPageAsync') return async page => {
               if(runtime.taskPageId&&unwrap(page).id!==runtime.taskPageId)throw new Error('Explicit step tasks cannot switch away from their original page')
@@ -177,7 +187,10 @@
             if (target === figma && key === 'createAutoLayout') return (direction = 'HORIZONTAL', props = {}) => {
               if (typeof direction === 'object') { props = direction; direction = 'HORIZONTAL' }
               if (!['HORIZONTAL','VERTICAL'].includes(direction)) throw new Error('Invalid auto-layout direction')
-              const frame = figma.createFrame(); if(runtime.creationReceipt)scope.DshFigmaRecovery.created(runtime,frame); frame.layoutMode = direction
+              const frame = figma.createFrame()
+              runtime.recordWrite({created:[frame.id],api:'createAutoLayout'})
+              if(runtime.creationReceipt)scope.DshFigmaRecovery.created(runtime,frame)
+              frame.layoutMode = direction
               frame.primaryAxisSizingMode = 'AUTO'; frame.counterAxisSizingMode = 'AUTO'
               frame.layoutSizingHorizontal = 'HUG'; frame.layoutSizingVertical = 'HUG'
               return set(frame, props)
@@ -185,7 +198,7 @@
             const v = target[key]
             return typeof v === 'function' ? (...args) => {
               if(runtime.creationReceipt){const receipt=runtime.creationReceipt;if((String(key).startsWith('create')&&!['createFrame','createRectangle','createEllipse','createLine','createPolygon','createStar','createText','createVector','createSection','createComponent','createNodeFromSvg','createInstance'].includes(key))||isNode(target)&&!receipt.ids.has(target.id)&&/^(set|remove|resize|swap|apply|insert)/.test(String(key))||isNode(target)&&key==='appendChild'&&!receipt.ids.has(unwrap(args[0])?.id))receipt.unavailable='Script changes existing/dependent resources outside cleanup coverage'}
-              const out=v.apply(target,args.map(unwrap));if(runtime.creationReceipt&&(String(key).startsWith('create')||key==='clone')){if(out?.then)out.then(node=>scope.DshFigmaRecovery.created(runtime,node),()=>{});else scope.DshFigmaRecovery.created(runtime,out)}if(runtime.writeJournal){if(String(key).startsWith('create')&&isNode(out))runtime.recordWrite({created:[out.id],api:String(key)});else if(isNode(target)&&/^(set|append|insert|resize|remove|swap|apply)/.test(String(key)))runtime.recordWrite({updated:{nodeId:target.id,api:String(key)}})}
+              const out=v.apply(target,args.map(unwrap));if(runtime.creationReceipt&&(String(key).startsWith('create')||key==='clone')){if(out?.then)out.then(node=>scope.DshFigmaRecovery.created(runtime,node),()=>{});else scope.DshFigmaRecovery.created(runtime,out)}if(runtime.writeJournal){if((String(key).startsWith('create')||key==='clone')&&isNode(out))runtime.recordWrite({created:[out.id],api:String(key)});else if(isNode(target)&&/^(set|append|insert|resize|remove|swap|apply)/.test(String(key)))runtime.recordWrite({updated:{nodeId:target.id,api:String(key)}})}
               if(out&&typeof out.then==='function')return out.then(async resolved=>{if(key==='getMainComponentAsync')components.set(target,resolved);return wrap(resolved)})
               if(key==='createInstance'&&target.type==='COMPONENT')components.set(out,target)
               if(key==='swapComponent')components.set(target,unwrap(args[0]))
@@ -194,7 +207,7 @@
             } : wrap(v)
           },
           has(_target, key) {
-            if (key === 'set' || ['matches','tree','placeholder'].includes(key)&&isNode(value) || key==='findPlacement'&&value.type==='PAGE' || key === 'query' && value.findAll || key === 'screenshot' && value.exportAsync || ['createAutoLayout','io'].includes(key)&&value===figma) return true
+            if (key === 'set' || ['matches','tree','placeholder'].includes(key)&&isNode(value) || key==='findPlacement'&&value.type==='PAGE' || key === 'query' && value.findAll || key === 'screenshot' && value.exportAsync || ['createAutoLayout','io','icon'].includes(key)&&value===figma) return true
             return key in value
           },
           set(_target, key, next) {
@@ -297,7 +310,7 @@
         // Never trust an exception property supplied by user code. Only pre-execution failures are retry-safe.
         const nativeMessage=String(cause&&cause.message||cause)
         const error=new Error(/createCodeLayer.*(?:not a function|undefined)/.test(nativeMessage)&&typeof this.figma.createCodeLayer!=='function'?'FIGMA_CODE_LAYER_UNAVAILABLE: This editor does not expose local Code Layer creation. '+nativeMessage:nativeMessage)
-        error.safeToRetryWithoutCanvasRead=method==='use_figma'?args.readOnly===true||!this.scriptEntered:method==='rollback'?!this.mutationEntered:['batch_edit','generate_diagram','generate_deck','apply_shader','import_dom_snapshot','create_variables','add_variable_modes','set_design_reference','clear_design_reference'].includes(method)&&!this.mutationEntered
+        error.safeToRetryWithoutCanvasRead=method==='use_figma'?args.readOnly===true||!this.scriptEntered:!this.mutationEntered
         if(method==='use_figma'&&args.readOnly)error.executionState='read-only'
         if(this.creationReceipt){try{error.cleanup=await scope.DshFigmaRecovery.failed(this)}catch{this.creationReceipt.dispose?.();error.cleanup={available:false,reason:'Cleanup evidence unavailable'}}}
         if(this.writeJournal)error.journal={...this.writeJournal,failedAt:{stack:String(cause.stack??'').split('\n').slice(0,3).join('\n')}}
@@ -407,7 +420,9 @@
         case 'get_local_component_links': { const n=await this.node(args.nodeId); value = JSON.parse(n.getPluginData('dsh-code-links') || '[]'); break }
         case 'set_local_component_links': {
           if (!Array.isArray(args.links) || args.links.length > 100) throw new Error('Expected at most 100 component links')
-          const n=await this.node(args.nodeId); n.setPluginData('dsh-code-links',JSON.stringify(args.links)); value={id:n.id,links:args.links,scope:'DSH plugin data; not published Figma Code Connect'}; f.commitUndo(); break
+          const n=await this.node(args.nodeId), links=JSON.stringify(args.links)
+          this.mutationEntered=true
+          n.setPluginData('dsh-code-links',links); value={id:n.id,links:args.links,scope:'DSH plugin data; not published Figma Code Connect'}; f.commitUndo(); break
         }
         case 'get_capabilities': value=await scope.DshFigmaCapabilities.probe(f,args.nodeId?await this.node(args.nodeId):undefined); break
         case 'get_motion_context': { const n=await this.node(args.nodeId); value=scope.DshFigmaCapabilities.motionContext(n,args); break }
@@ -416,8 +431,9 @@
           if (!Array.isArray(ids) || !ids.length || ids.length > 20) throw new Error('Select or specify 1–20 nodes')
           const format = String(args.format || 'PNG').toUpperCase()
           if (!['PNG','JPG','SVG','PDF'].includes(format)) throw new Error('Supported formats: PNG, JPG, SVG, PDF')
-          assets=[]; let total=0; const hashes=new Set()
-          const add = (name,mime,bytes) => { total+=bytes.length; if(total>12*1024*1024) throw new Error('Asset batch exceeds 12 MiB; export fewer or smaller nodes'); assets.push({name,mimeType:mime,data:f.base64Encode(bytes)}) }
+          const maxNodes=integer(args.maxNodes,5000,1,10000,'maxNodes')
+          assets=[]; let total=0,visited=0; const hashes=new Set()
+          const add = (name,mime,bytes) => { if(assets.length>=40)throw new Error('Export exceeds 40 files; select a smaller subtree'); total+=bytes.length; if(total>12*1024*1024) throw new Error('Asset batch exceeds 12 MiB; export fewer or smaller nodes'); assets.push({name,mimeType:mime,data:f.base64Encode(bytes)}) }
           for (const id of ids) {
             const node = await this.node(id), options={format}
             if (['PNG','JPG'].includes(format)) { const scale=args.scale??1; if(!Number.isFinite(scale)||scale<0.01||scale>4) throw new Error('Scale must be 0.01–4'); options.constraint={type:'SCALE',value:scale} }
@@ -425,10 +441,18 @@
             if(this.metrics)this.metrics.exportMs+=now()-exportStarted
             add(node.name+'.'+format.toLowerCase(),{PNG:'image/png',JPG:'image/jpeg',SVG:'image/svg+xml',PDF:'application/pdf'}[format],exported)
             if(args.includeOriginalImages) {
-              const nodes=[node,...(node.findAll?node.findAll(n=>Array.isArray(n.fills)&&n.fills.some(p=>p.type==='IMAGE')):[])]
-              for(const child of nodes) for(const paint of Array.isArray(child.fills)?child.fills:[]) if(paint.type==='IMAGE'&&paint.imageHash&&!hashes.has(paint.imageHash)) {
-                hashes.add(paint.imageHash); if(hashes.size>20) throw new Error('More than 20 source images; select a smaller subtree')
-                const image=f.getImageByHash(paint.imageHash); if(image) add(paint.imageHash+'.bin','application/octet-stream',await image.getBytesAsync())
+              const pending=[node]
+              while(pending.length){
+                const child=pending.pop()
+                if(++visited>maxNodes)throw new Error('Asset traversal exceeds maxNodes; select a smaller subtree')
+                for(const paint of Array.isArray(child.fills)?child.fills:[])if(paint.type==='IMAGE'&&paint.imageHash&&!hashes.has(paint.imageHash)){
+                  hashes.add(paint.imageHash); if(hashes.size>20) throw new Error('More than 20 source images; select a smaller subtree')
+                  const image=f.getImageByHash(paint.imageHash); if(image) add(paint.imageHash+'.bin','application/octet-stream',await image.getBytesAsync())
+                }
+                const children=child.children
+                if(!Array.isArray(children))continue
+                if(visited+pending.length+children.length>maxNodes)throw new Error('Asset traversal exceeds maxNodes; select a smaller subtree')
+                for(let i=children.length-1;i>=0;i--)pending.push(children[i])
               }
             }
           }
@@ -441,8 +465,8 @@
           const ids=[]; let x=f.viewport.center.x, y=f.viewport.center.y
           for(const asset of args.assets) {
             let node
-            if(asset.mimeType==='image/svg+xml') node=f.createNodeFromSvg(asset.svg)
-            else { const image=f.createImage(f.base64Decode(asset.data)); const size=await image.getSizeAsync(); node=f.createRectangle(); node.resize(size.width,size.height); node.fills=[{type:'IMAGE',imageHash:image.hash,scaleMode:'FILL'}] }
+            if(asset.mimeType==='image/svg+xml') { this.mutationEntered=true; node=f.createNodeFromSvg(asset.svg) }
+            else { const image=f.createImage(f.base64Decode(asset.data)); const size=await image.getSizeAsync(); this.mutationEntered=true; node=f.createRectangle(); node.resize(size.width,size.height); node.fills=[{type:'IMAGE',imageHash:image.hash,scaleMode:'FILL'}] }
             node.name=asset.name; parent.appendChild(node)
             if(!parent.layoutMode||parent.layoutMode==='NONE') { node.x=x; node.y=y; x+=node.width+32 }
             ids.push(node.id)
@@ -456,6 +480,7 @@
             if(++count>500) throw new Error('Scene exceeds 500 nodes')
             const constructors={FRAME:'createFrame',TEXT:'createText',RECTANGLE:'createRectangle',ELLIPSE:'createEllipse',COMPONENT:'createComponent',SECTION:'createSection',STICKY:'createSticky',SHAPE_WITH_TEXT:'createShapeWithText'}
             const method=constructors[spec.type]; if(!method||typeof f[method]!=='function') throw new Error('Unsupported scene node type: '+spec.type)
+            this.mutationEntered=true
             const n=f[method]();ids.push(n.id);this.recordWrite({created:[n.id],api:method});parent.appendChild(n)
             const props=spec.props||{}
             if(n.type==='TEXT') { const font=props.fontName||{family:'Inter',style:'Regular'}; await f.loadFontAsync(font); n.fontName=font }

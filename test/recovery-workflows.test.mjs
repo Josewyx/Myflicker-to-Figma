@@ -106,3 +106,22 @@ test('explicit allVariables returns a full scoped collection beyond default pagi
  const all=await f.runtime.run('get_variable_defs',{collectionIds:['collection1'],allVariables:true});assert.equal(all.value.variables.length,70);assert.equal(all.value.pagination,undefined)
  await assert.rejects(f.runtime.run('get_variable_defs',{allVariables:true,limit:100}),/without pagination/)
 })
+
+test('idempotency and step-task caps evict settled records while protecting unfinished entries',async t=>{
+ const h=await home(t),idem=new IdempotencyStore(h,{limit:2,ttl:1000}),scope=['w','ws','f']
+ const l1=await idem.begin(scope,'k1','use_figma',{code:'a'});await idem.finish(l1,out(1))
+ await idem.begin(scope,'k2','use_figma',{code:'b'}) // pending / unsettled on disk
+ const l3=await idem.begin(scope,'k3','use_figma',{code:'c'});await idem.finish(l3,out(3))
+ const restarted=new IdempotencyStore(h,{limit:2,ttl:1000})
+ // k1 (settled) was evicted to make room for k3, while k2 (unsettled) stayed protected.
+ await assert.rejects(restarted.begin(scope,'k2','use_figma',{code:'b'}),/no retained final/)
+ await restarted.begin(scope,'k4','use_figma',{code:'d'}) // now both k2 & k4 are pending
+ await assert.rejects(restarted.begin(scope,'k5','use_figma',{code:'e'}),/capacity reached/)
+ const tasks=new StepTasks(h,{limit:2,ttl:1000})
+ const invoke=async(name)=>name==='get_selection'?out({page:{id:'p'}}):out({id:'x'})
+ await tasks.run(scope,{action:'start',taskKey:'t1',steps:[{tool:'use_figma',args:{code:'1'}}]},invoke)
+ const t2=await tasks.run(scope,{action:'start',taskKey:'t2',steps:[{tool:'use_figma',args:{code:'1'}},{tool:'use_figma',args:{code:'2'}}]},invoke)
+ await tasks.run(scope,{action:'start',taskKey:'t3',steps:[{tool:'use_figma',args:{code:'1'}}]},invoke)
+ const list=await tasks.run(scope,{action:'status',taskId:t2.taskId},invoke)
+ assert.equal(list.state,'ready')
+})
