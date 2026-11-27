@@ -9,13 +9,13 @@ import {scanProject,matchProjectAssets,projectMappings} from '../lib/project-ind
 import {recipes} from '../lib/recipes.mjs'
 import {randomUUID} from 'node:crypto'
 import {realpath,stat} from 'node:fs/promises'
-import {dirname,parse,sep} from 'node:path'
+import {dirname,join,parse,sep} from 'node:path'
 import {LocalBridge,hello,readBody} from '../lib/bridge.mjs'
 import {LocalFigmaTasks,FIGMA_USE_CONTRACT} from '../lib/figma-use-contract.mjs'
 import {requiredQueryFeatureVersion} from '../lib/catalog.mjs'
 import {preflightScript,ScriptPreflightError} from '../lib/script-preflight.mjs'
 import {readAssets,saveAssets,localResult} from '../lib/assets.mjs'
-import {agentToken,bridgeToken,credentialsEqual} from '../lib/storage.mjs'
+import {agentToken,bridgeToken,credentialsEqual,privateDirectory,privateJson,readPrivateJson} from '../lib/storage.mjs'
 import {configuration,PACKAGE,PROTOCOL} from './config.mjs'
 import {prepareMfCompanion} from './companion.mjs'
 import {validateCall,textResult,readGuide} from './tools.mjs'
@@ -37,21 +37,44 @@ async function resolveWorkspace(input,configured){
 }
 
 export class MfHub extends LocalBridge{
-  constructor(options){super({...options,version:PACKAGE.version,protocol:PROTOCOL});this.config=options;this.clients=new Map();this.tasks=new LocalFigmaTasks();this.idempotency=new IdempotencyStore(options.home);this.stepTasks=new StepTasks(options.home);this.lastUse=Date.now();this.setupPage=createSetupPage({hub:this,reveal:options.reveal})}
+  constructor(options){super({...options,version:PACKAGE.version,protocol:PROTOCOL});this.config=options;this.clients=new Map();this.tasks=new LocalFigmaTasks();this.idempotency=new IdempotencyStore(options.home);this.stepTasks=new StepTasks(options.home);this.lastUse=Date.now();this.pairedBefore=false;this.pairedWrite=null;this.setupPage=createSetupPage({hub:this,reveal:options.reveal})}
   async initialize(){
     this.agentCredential=await agentToken(this.config.home)
     if(credentialsEqual(this.token,this.agentCredential))throw Error('Figma agent and companion credentials must be distinct')
+    this.pairedBefore=Boolean((await readPrivateJson(join(await privateDirectory(this.config.home),'paired-state.json')).catch(()=>null))?.pairedAt)
     await this.start()
     try{this.companion=await prepareMfCompanion({...this.config,port:this.port,token:this.token})}catch(e){await this.close();throw e}
     this.cleanup=setInterval(()=>{
       // Expire abandoned transport state, never an in-flight operation or document.
-      for(const [id,c] of this.clients)if(c.pending===0&&Date.now()-c.lastUse>60*60*1000){this.clients.delete(id);this.tasks.close(id)}
-      if(!this.clients.size&&!this.documents.size&&Date.now()-this.lastUse>30*60*1000)void this.close()
+      for(const [id,c] of this.clients)if(c.pending===0&&Date.now()-c.lastUse>4*60*60*1000){this.clients.delete(id);this.tasks.close(id)}
+      if(!this.clients.size&&!this.documents.size&&Date.now()-this.lastUse>2*60*60*1000)void this.close()
     },60000);this.cleanup.unref()
     return this
   }
+  async onDocumentConnected(){
+    if(!this.pairedBefore){
+      this.pairedBefore=true
+      this.pairedWrite??=privateDirectory(this.config.home).then(dir=>privateJson(join(dir,'paired-state.json'),{pairedAt:new Date().toISOString()})).catch(()=>{})
+    }
+    await this.pairedWrite
+  }
+  resolveBinding(client,rawDocs=this.list()){
+    if(!client?.binding)return {doc:null,rebound:false}
+    const exact=rawDocs.find(d=>d.connectionId===client.binding.connectionId)
+    if(exact)return {doc:exact,rebound:false}
+    const targetKey=client.binding.fileKey
+    if(targetKey&&!targetKey.startsWith('local:')){
+      const matches=rawDocs.filter(d=>d.fileKey===targetKey)
+      if(matches.length===1&&!matches[0].needsInspection&&!matches[0].quarantined){
+        client.binding=matches[0]
+        return {doc:matches[0],rebound:true}
+      }
+    }
+    return {doc:null,rebound:false}
+  }
   status(client,{compact=false}={}){
-    const documents=this.list().map(d=>({...d,fileKey:d.fileKey??`local:${d.connectionId}`}))
+    const rawDocs=this.list(),documents=rawDocs.map(d=>({...d,fileKey:d.fileKey??`local:${d.connectionId}`}))
+    if(client)this.resolveBinding(client,rawDocs)
     const previous=client?.binding
     const anonymousWrites=this.unresolvedAnonymous()
     const value={product:'myflicker-to-figma',protocol:PROTOCOL,version:PACKAGE.version,ready:!!this.companion,backend:'local',officialMcpUsed:false,officialMcpQuotaUsed:false,accountPermissionsStillApply:true,bridgePort:this.port,companion:this.companion??null,setupUrl:`http://127.0.0.1:${this.port}/setup`,documents,figmaUseContract:FIGMA_USE_CONTRACT,
@@ -67,7 +90,7 @@ export class MfHub extends LocalBridge{
   }
   document(client){
     if(!client.binding){const docs=this.list();if(docs.length!==1)throw Object.assign(new Error(docs.length?'Multiple Figma documents are connected. Select one with figma_select_document.':'Figma 配套插件尚未运行。打开连接向导，在目标文件运行 Myflicker-to-Figma。'),{code:docs.length?'CHOOSE_DOCUMENT':'COMPANION_NOT_RUNNING'});client.binding=docs[0]}
-    const doc=this.list().find(d=>d.connectionId===client.binding.connectionId)
+    const {doc}=this.resolveBinding(client)
     if(!doc)throw new Error('Previously selected document disconnected. Inspect figma_status and explicitly select the intended document again; no automatic switch or replay.')
     return doc
   }
@@ -85,7 +108,7 @@ export class MfHub extends LocalBridge{
         const deadline=Date.now()+1000*(args.waitSeconds??0)
         while(!this.list().length&&Date.now()<deadline){signal?.throwIfAborted();await new Promise(r=>setTimeout(r,250))}
         const status=this.status(client,{compact:true}),connected=status.documents.length>0
-        return textResult({connected,state:connected?'connected':'needs_user_action',setupUrl:connected?null:status.setupUrl,showSetupWizard:!connected,requiresConnectionAction:!connected,documents:status.documents,documentBinding:status.documentBinding,connectionHealth:status.connectionHealth,nextAction:connected?(status.documentBinding.requiresSelection?'Use figma_select_document to confirm the intended document.':'Connection is ready. Continue the user task immediately through local tools; do not ask the user to connect again or open setup. Reuse the current task session when available; never close the companion window.'):'请打开连接向导，首次导入后在目标 Figma 文件运行 Myflicker-to-Figma。此步骤由用户完成，Agent 不需要 Computer Use。'})
+        return textResult({connected,pairedBefore:this.pairedBefore,state:connected?'connected':'needs_user_action',setupUrl:connected?null:status.setupUrl,showSetupWizard:!connected,requiresConnectionAction:!connected,documents:status.documents,documentBinding:status.documentBinding,connectionHealth:status.connectionHealth,nextAction:connected?(status.documentBinding.requiresSelection?'Use figma_select_document to confirm the intended document.':'Connection is ready. Continue the user task immediately through local tools; do not ask the user to connect again or open setup. Reuse the current task session when available; never close the companion window.'):(this.pairedBefore?'此电脑此前已导入过插件。请提示用户在目标 Figma 文件运行 Plugins → Development → Myflicker-to-Figma；仅在找不到入口或排查时再提供 setupUrl。':'请打开连接向导，首次导入后在目标 Figma 文件运行 Myflicker-to-Figma。此步骤由用户完成，Agent 不需要 Computer Use。')})
       }
       if(name==='figma_read_guide')return await readGuide(args.topic)
       if(name==='figma_select_document'){

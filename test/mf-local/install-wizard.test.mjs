@@ -97,6 +97,36 @@ test('connection wizard guides import, switches to runtime and confirms actual c
  assert.equal($('done').hidden,true);assert.equal($('run').hidden,false)
 })
 
+test('connection wizard collapses healthy diagnostics and routes returning users straight to run',async()=>{
+ const html=await readFile(new URL('../../mf/setup-page.html',import.meta.url),'utf8')
+ const elements=new Map()
+ const $=id=>{if(!elements.has(id))elements.set(id,{hidden:false,disabled:false,textContent:'',dataset:{}});return elements.get(id)}
+ let filesReady=true,stateName='waiting'
+ const document={body:{dataset:{}},getElementById:$,querySelector:selector=>selector==='meta[name="mf-nonce"]'?{content:'nonce'}:null}
+ const state=()=>({version:'0.6.2',platform:'darwin',arch:'arm64',pairedBefore:true,health:{state:stateName,compatible:true,filesReady,missingFiles:filesReady?[]:['ui.html'],companions:[],message:'health'},manifest:'~/manifest.json',connected:false,documentCount:0,documentNames:[]})
+ const ctx=vm.createContext({document,navigator:{clipboard:{writeText:async()=>{}}},fetch:async()=>({ok:true,json:async()=>state()}),setTimeout:()=>1,clearTimeout(){}})
+ vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],ctx)
+ for(let i=0;i<4;i++)await new Promise(r=>setImmediate(r))
+ assert.equal($('health').open,false)
+ assert.equal($('health').dataset.warning,'false')
+ assert.equal($('import').hidden,true)
+ assert.equal($('run').hidden,false)
+ $('health').open=true
+ await vm.runInContext('refresh()',ctx)
+ assert.equal($('health').open,true)
+ filesReady=false;stateName='files-missing'
+ await vm.runInContext('refresh()',ctx)
+ assert.equal($('health').open,true)
+ assert.equal($('health').dataset.warning,'true')
+ $('back').onclick()
+ assert.equal($('import').hidden,false)
+ assert.equal($('run').hidden,true)
+ filesReady=true;stateName='waiting'
+ await vm.runInContext('refresh()',ctx)
+ assert.equal($('health').open,false)
+ assert.equal($('import').hidden,false)
+})
+
 test('a complete visible import folder is prepared without overwriting user folders or following symlinks',async t=>{
  const {mkdtemp,mkdir,writeFile,stat,lstat,symlink,rm}=await import('node:fs/promises')
  const {join}=await import('node:path')

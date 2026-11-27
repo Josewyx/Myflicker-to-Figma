@@ -287,3 +287,52 @@ test('hubRequest enforces dual tokens and hostOnly tools track client.pending',a
  assert.equal(peakPending,1)
  assert.equal(entry.pending,0)
 })
+
+test('verified cloud fileKey auto-rebinds only on clean single-match reconnect',async t=>{
+ const {hub,open,call}=await setup(t),client=await open(),f=await fixtureRuntime()
+ const connectCloud=async name=>{
+  const r=await request(hub,'/connect',{name,editorType:'figma',fileKey:'CloudFileKey123',fileKeyVerified:true,featureVersion:8})
+  assert.equal(r.status,200)
+  return (await r.json()).connectionId
+ }
+ const id1=await connectCloud('Cloud Design')
+ await call(client,'figma_select_document',{connectionId:id1})
+ const sel=call(client,'get_selection',{});await runJob(hub,id1,f.runtime);assert.ok(!(await sel).isError)
+ await request(hub,'/disconnect',{connectionId:id1})
+ const id2=await connectCloud('Cloud Design')
+ const st=await call(client,'figma_status',{compact:true})
+ assert.equal(st.structuredContent.documentBinding.state,'connected')
+ assert.equal(st.structuredContent.documentBinding.lastSelected.connectionId,id2)
+ assert.equal(st.structuredContent.documentBinding.requiresSelection,false)
+ const direct=call(client,'use_figma',{fileKey:'CloudFileKey123',description:'rebound write',code:'return figma.currentPage.id'})
+ await runJob(hub,id2,f.runtime)
+ assert.equal((await direct).structuredContent.result,f.page.id)
+
+ // Barrier-protected reconnect must require explicit inspection/selection.
+ const controller=new AbortController()
+ const aborted=call(client,'use_figma',{fileKey:'CloudFileKey123',description:'aborted',code:'return 1'},controller.signal).catch(e=>e)
+ const polled=await (await request(hub,'/poll',{connectionId:id2})).json()
+ controller.abort();await aborted
+ for(let i=0;i<30&&!hub.documents.get(id2).uncertain;i++)await new Promise(r=>setTimeout(r,10))
+ assert.equal(hub.documents.get(id2).uncertain,true)
+ await request(hub,'/result',{connectionId:id2,id:polled.id,ok:true,result:{value:1,images:[]}})
+ await request(hub,'/disconnect',{connectionId:id2})
+ const id3=await connectCloud('Cloud Design')
+ assert.equal(hub.documents.get(id3).uncertain,true)
+ const blockedStatus=await call(client,'figma_status',{compact:true})
+ assert.equal(blockedStatus.structuredContent.documentBinding.state,'disconnected')
+ assert.equal(blockedStatus.structuredContent.documentBinding.requiresSelection,true)
+ const blockedWrite=await call(client,'use_figma',{fileKey:'CloudFileKey123',description:'blocked',code:'return 1'})
+ assert.equal(blockedWrite.isError,true);assert.match(blockedWrite.structuredContent.error,/disconnected/)
+ await call(client,'figma_select_document',{connectionId:id3})
+ const meta=call(client,'get_metadata',{});await runJob(hub,id3,f.runtime);assert.ok(!(await meta).isError)
+ assert.equal(hub.documents.get(id3).uncertain,false)
+
+ // Ambiguous duplicate fileKey windows must never auto-rebind.
+ await connectCloud('Cloud Design Window 2')
+ await request(hub,'/disconnect',{connectionId:id3})
+ await connectCloud('Cloud Design')
+ const ambiguous=await call(client,'figma_status',{compact:true})
+ assert.equal(ambiguous.structuredContent.documentBinding.state,'disconnected')
+ assert.equal(ambiguous.structuredContent.documentBinding.requiresSelection,true)
+})

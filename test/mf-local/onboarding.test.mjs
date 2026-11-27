@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtemp,mkdir,readFile,writeFile,rm,access} from 'node:fs/promises'
+import {mkdtemp,mkdir,readFile,writeFile,rm,access,stat} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createServer} from 'node:http'
@@ -19,9 +19,9 @@ async function fixture(t){
  return {hub,home,workspace,reveals,config:{home,port:hub.port,timeoutMs:2000,portExplicit:true}}
 }
 test('wizard checks connection without credentials and reveal is local, nonce-protected and path-fixed',async t=>{
- const {hub,reveals}=await fixture(t),base=`http://127.0.0.1:${hub.port}`
+ const {hub,home,reveals}=await fixture(t),base=`http://127.0.0.1:${hub.port}`
  const page=await fetch(base+'/setup');assert.equal(page.status,200);assert.match(page.headers.get('content-security-policy'),/frame-ancestors 'none'/)
- let state=await (await fetch(base+'/setup/status')).json();assert.equal(state.connected,false);assert.equal(Object.hasOwn(state,'actionNonce'),false);assert.ok(!JSON.stringify(state).includes(hub.token))
+ let state=await (await fetch(base+'/setup/status')).json();assert.equal(state.connected,false);assert.equal(state.pairedBefore,false);assert.equal(Object.hasOwn(state,'actionNonce'),false);assert.ok(!JSON.stringify(state).includes(hub.token))
  const post=input=>fetch(base+'/setup/reveal',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)})
  assert.equal((await post({nonce:'wrong'})).status,403)
  assert.equal((await fetch(base+'/setup/status',{headers:{origin:'https://evil.example'}})).status,403)
@@ -39,9 +39,23 @@ test('wizard checks connection without credentials and reveal is local, nonce-pr
  assert.equal((await post({nonce,path:'/arbitrary/path'})).status,200)
  assert.deepEqual(reveals,[[hub.companion.manifest,{reveal:true}]])
  await connect(hub,'<img src=x onerror=alert(1)>',8)
- state=await (await fetch(base+'/setup/status')).json();assert.equal(state.connected,true);assert.equal(state.documentCount,1)
+ state=await (await fetch(base+'/setup/status')).json();assert.equal(state.connected,true);assert.equal(state.pairedBefore,true);assert.equal(state.documentCount,1)
  assert.equal(state.documentNames[0],'<img src=x onerror=alert(1)>')
  assert.equal([...hub.documents.values()][0].queue.length,0)
+ assert.equal((await stat(join(home,'figma','paired-state.json'))).mode&0o777,0o600)
+ await hub.close()
+ const hub2=await new MfHub({home,port:0,token:await bridgeToken(home)}).initialize()
+ try{
+  const state2=await (await fetch(`http://127.0.0.1:${hub2.port}/setup/status`)).json()
+  assert.equal(state2.pairedBefore,true);assert.equal(state2.connected,false)
+  const workspace=join(home,'workspace')
+  const client=await new HubClient({home,port:hub2.port,timeoutMs:2000,portExplicit:true}).connect(workspace)
+  try{
+   const conn=await client.call('figma_connect')
+   assert.equal(conn.structuredContent.pairedBefore,true)
+   assert.ok(conn.structuredContent.setupUrl)
+  }finally{await client.close()}
+ }finally{await hub2.close()}
 })
 test('connect waits for the user and client expiry recovers status without replaying canvas actions',async t=>{
  const {hub,config,workspace}=await fixture(t),client=await new HubClient(config).connect(workspace)
@@ -174,4 +188,39 @@ test('foreign 200 HTML and 500 occupants trigger alternate port without receivin
  const afterReconnect=await client.call('figma_connect')
  assert.equal(afterReconnect.structuredContent.documentBinding.requiresSelection,true)
  assert.match(afterReconnect.structuredContent.nextAction,/figma_select_document/)
+})
+
+test('companion auto-collapses after connecting, expands on failure, and persists manual preference',async()=>{
+ const script=await readFile(new URL('../../mf/companion-client.js',import.meta.url),'utf8')
+ const boot=compactPref=>{
+  const elements=new Map(),messages=[],timeouts=[];let failPoll,nextId=1,polls=0
+  const element=()=>({value:'',textContent:'',setAttribute(){},getBoundingClientRect(){return {height:52}}})
+  const document={body:{dataset:{}},querySelector(id){if(!elements.has(id))elements.set(id,element());return elements.get(id)}}
+  const parent={postMessage:m=>messages.push(m)},window={}
+  const ok=value=>({ok:true,status:200,json:async()=>value})
+  const ctx=vm.createContext({document,parent,window,top:{},crypto:{getRandomValues:crypto.getRandomValues.bind(crypto)},URL,AbortSignal,setInterval(){},setTimeout:(fn,ms)=>{const id=nextId++;timeouts.push({id,fn,ms});return id},clearTimeout:id=>{const i=timeouts.findIndex(t=>t.id===id);if(i>=0)timeouts.splice(i,1)},fetch:async(url,options)=>{
+   if(url.endsWith('/hello'))return ok({product:'myflicker-to-figma',protocol:1,ready:true,proof:peerProof('a'.repeat(64),JSON.parse(options.body).nonce)})
+   if(url.endsWith('/connect'))return ok({connectionId:'c1'})
+   if(url.endsWith('/poll')){polls++;return new Promise((_,rej)=>{failPoll=rej})}
+   throw Error('Unexpected: '+url)
+  }})
+  vm.runInContext(script,ctx)
+  window.onmessage({source:parent,data:{pluginMessage:{type:'document',name:'Canvas',editorType:'figma',compact:compactPref,connection:{token:'a'.repeat(64),port:3057,version:'test'}}}})
+  return {elements,messages,timeouts,document,get polls(){return polls},triggerPollFail:()=>failPoll(Object.assign(new Error('down'),{status:500}))}
+ }
+ const s1=boot(null)
+ for(let i=0;i<50&&!s1.polls;i++)await new Promise(r=>setTimeout(r,10))
+ assert.equal(s1.polls,1)
+ const auto=s1.timeouts.find(t=>t.ms===800);assert.ok(auto)
+ auto.fn();assert.equal(s1.document.body.dataset.compact,'true')
+ s1.triggerPollFail()
+ for(let i=0;i<10&&s1.document.body.dataset.compact==='true';i++)await new Promise(r=>setTimeout(r,10))
+ assert.equal(s1.document.body.dataset.compact,'false')
+ s1.elements.get('#compact').onclick();assert.equal(s1.document.body.dataset.compact,'true')
+ s1.elements.get('#compact').onclick();assert.equal(s1.document.body.dataset.compact,'false')
+ assert.deepEqual(s1.messages.filter(m=>m.pluginMessage.type==='set-compact').map(m=>m.pluginMessage.compact),[true,false])
+ const s2=boot(false)
+ for(let i=0;i<50&&!s2.polls;i++)await new Promise(r=>setTimeout(r,10))
+ assert.equal(s2.document.body.dataset.compact,'false')
+ assert.equal(s2.timeouts.some(t=>t.ms===800),false)
 })

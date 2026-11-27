@@ -31,7 +31,7 @@ export function createSetupPage({hub,reveal=openLocal,launchFigma=async()=>{
       if(!hub.companion)return send(res,503,{error:'Preparing local connection'})
       const documents=hub.list(),health=await connectionHealth(hub)
       const manifest=hub.companion.importManifest??hub.companion.manifest
-      return send(res,200,{health,version:hub.status().version,platform:process.platform,arch:process.arch,connected:documents.length>0,documentCount:documents.length,documentNames:documents.map(d=>d.name),manifest:manifest.replaceAll(homedir(),'~'),importFolderName:basename(hub.companion.importFolder??'')||null})
+      return send(res,200,{health,version:hub.status().version,platform:process.platform,arch:process.arch,pairedBefore:Boolean(hub.pairedBefore),connected:documents.length>0,documentCount:documents.length,documentNames:documents.map(d=>d.name),manifest:manifest.replaceAll(homedir(),'~'),importFolderName:basename(hub.companion.importFolder??'')||null})
     }
     if(req.method==='POST'&&['/setup/reveal','/setup/open-figma','/setup/repair'].includes(req.url)){
       if(!String(req.headers['content-type']??'').startsWith('application/json'))return send(res,415,{error:'JSON required'})

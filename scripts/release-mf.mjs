@@ -30,7 +30,7 @@ try{
   const files=await packageFiles(stage)
   // Reject local-state paths and personal setup data before creating a shareable artifact.
   for(const path of files){
-    if(path.split(/[\\/]/).some(part=>/^(?:\.installation\.json|bridge-token|agent-token|plugin-id|runtime\.json|oauth\.json)$/i.test(part)))throw Error('Private file in release: '+path)
+    if(path.split(/[\\/]/).some(part=>/^(?:\.installation\.json|bridge-token|agent-token|plugin-id|paired-state\.json|runtime\.json|oauth\.json)$/i.test(part)))throw Error('Private file in release: '+path)
     if(!path.startsWith('runtime-payload/')){
       const text=await readFile(join(stage,path),'utf8')
       if(/\/(?:Users|home)\/[^\s/]+\//.test(text))throw Error('Local identity in release: '+path)

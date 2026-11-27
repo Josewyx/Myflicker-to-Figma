@@ -8,10 +8,15 @@ figma.ui.onmessage = async message => {
     if (Number.isFinite(message.height)) figma.ui.resize(width, Math.max(minHeight, Math.min(maxHeight, Math.round(message.height))))
     return
   }
+  if (message.type === 'set-compact') {
+    try { await figma.clientStorage?.setAsync?.('mf.compact', Boolean(message.compact)) } catch {}
+    return
+  }
   if (message.type === 'describe') {
-    let capabilities
+    let capabilities, compact = null
     try { capabilities = await globalThis.DshFigmaCapabilities.probe(figma) } catch {} // Discovery must not prevent pairing.
-    figma.ui.postMessage({ type: 'document', name: figma.root.name, editorType: figma.editorType, fileKey: figma.fileKey || null, featureVersion: 8, capabilities, companionVersion: globalThis.DSH_FIGMA_BOOTSTRAP?.version || null, connection: globalThis.DSH_FIGMA_BOOTSTRAP || null })
+    try { const saved = await figma.clientStorage?.getAsync?.('mf.compact'); if (typeof saved === 'boolean') compact = saved } catch {}
+    figma.ui.postMessage({ type: 'document', name: figma.root.name, editorType: figma.editorType, fileKey: figma.fileKey || null, featureVersion: 8, capabilities, compact, companionVersion: globalThis.DSH_FIGMA_BOOTSTRAP?.version || null, connection: globalThis.DSH_FIGMA_BOOTSTRAP || null })
     return
   }
   if (message.type !== 'execute') return
